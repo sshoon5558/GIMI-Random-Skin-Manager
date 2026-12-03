@@ -1,0 +1,10 @@
+rapidocr
+onnxruntime
+opencv-python
+mss
+numpy
+Pillow
+pywin32
+psutil
+rapidfuzz
+PyInstaller
