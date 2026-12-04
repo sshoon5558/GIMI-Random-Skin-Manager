@@ -2,6 +2,16 @@
 
 원신의 GIMI `Mods` 폴더에 있는 스킨을 관리하는 Windows 프로그램입니다. 게임 중에 단축키로 현재 캐릭터나 파티의 스킨을 바꾸고, 팝업에서 스킨을 미리 볼 수 있습니다.
 
+## 사용 모습
+
+**[단축키로 스킨 바꾸기 · MP4](assets/demo-hotkey.mp4)**
+
+[![게임 중 스킨이 바뀌는 장면](assets/demo-hotkey.jpg)](assets/demo-hotkey.mp4)
+
+**[미리보기에서 스킨 고르기 · MP4](assets/demo-preview.mp4)**
+
+[![미리보기를 보며 스킨을 고르는 장면](assets/demo-preview.jpg)](assets/demo-preview.mp4)
+
 ## 시작하기
 
 Windows x64와 GIMI가 설정된 원신이 필요합니다.
