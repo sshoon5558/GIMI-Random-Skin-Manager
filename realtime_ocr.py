@@ -191,7 +191,7 @@ def cross_role_match(old, new):
 
 
 class RealtimeRecognition:
-    def __init__(self, detector, *, capture=capture_party, clock=time.monotonic):
+    def __init__(self, detector, *, capture=capture_party, clock=time.monotonic, retain_frames=True):
         self.d = detector
         self.capture = capture
         self.clock = clock
@@ -200,6 +200,7 @@ class RealtimeRecognition:
         self.context = None
         self.pending = None
         self.last_report = None
+        self.retain_frames = retain_frames
         self.cache_checks = []
         self.capture_checks = []
         self.traveler_db = None
@@ -261,13 +262,14 @@ class RealtimeRecognition:
         hud=self.d.inspect_hud(im)
         # Ambiguous/non-standard recovery always sees the complete original ROI.
         if compact and (not hud[1] or not hud[6] or hud[7].get('geometry',{}).get('mode')!='height'):
+            del im, hud
             full,full_meta=self.capture(broad,executables)
             if full_meta!=meta:raise RuntimeError("축소 캡처 후 게임 창 변경")
             im,meta=full,full_meta;hud=self.d.inspect_hud(im)
             fallback=True
         else:fallback=False
         self.capture_checks.append({'roi':actual,'pixels':pixels,'grab_ms':round(grab_ms,2),'fallback_full':fallback})
-        frames.append((im,meta))
+        if frames is not None:frames.append((im,meta))
         if getattr(self.d.engine,"cancel_check",None):self.d.engine.cancel_check()
         check_deadline(self.d.engine.deadline)
         return hud,meta
@@ -375,7 +377,7 @@ class RealtimeRecognition:
             traveler_votes[slot]=identity
             return None
         for attempt in range(2):
-            hud, meta = self._grab(executables, d.initial_frames)
+            hud, meta = self._grab(executables, d.initial_frames if self.retain_frames else None)
             state = self.state(hud, meta, scope)
             report.update(capture_meta=meta, hud_diagnostics=hud[7])
             # References come from canonical HUD coordinates. A resized client
@@ -387,6 +389,7 @@ class RealtimeRecognition:
             if state is None:
                 if previous_state is not None or attempt:
                     return failure('hud_layout', '게임 HUD 또는 온필드 확인 실패')
+                del hud
                 continue
             if previous_state is not None and state != previous_state:
                 return failure('hud_changed', '인식 중 게임 창 또는 대상 슬롯 변경')
@@ -450,6 +453,7 @@ class RealtimeRecognition:
                 'rows': [{'slot': slot, 'source': accepted[slot][1], 'name': accepted[slot][0].as_dict()}
                          for slot in accepted]})
             if len(accepted) != len(wanted):
+                del hud
                 continue
             ids = [data[0].cid for data in accepted.values()]
             if len(ids) != len(set(ids)):
@@ -460,7 +464,7 @@ class RealtimeRecognition:
                           on_field=accepted[active][0].cid if active in accepted else None,
                           party_count=count, active_slot=active, confirmed_slots=list(wanted),
                           cache_hits=sum(data[1] == 'cache' for data in accepted.values()),
-                          captures=len(d.initial_frames), total_seconds=self.clock()-start)
+                          captures=attempt+1, total_seconds=self.clock()-start)
             self.pending = (state, accepted, report)
             return report, d.initial_frames
         missing=[str(slot) for slot in wanted if slot not in accepted] if previous_state is not None else []
@@ -479,7 +483,7 @@ class RealtimeRecognition:
         state, accepted, _ = self.pending
         self.discard_pending()
         scope = report['scope']
-        hud, meta = self._grab(executables, self.d.shadow_frames)
+        hud, meta = self._grab(executables, self.d.shadow_frames if self.retain_frames else None)
         if self.state(hud, meta, scope) != state:
             return {'ok': False, 'reason': '변경 전 HUD 또는 대상 슬롯 변경'}
         active = hud[6]

@@ -87,7 +87,7 @@ def execute_live(detector,manager,executables,scope,send_reload,*,
         else:
             from realtime_ocr import RealtimeRecognition
             fast=getattr(detector,'realtime',None)
-            if fast is None:fast=detector.realtime=RealtimeRecognition(detector)
+            if fast is None:fast=detector.realtime=RealtimeRecognition(detector,retain_frames=False)
             configure_traveler=getattr(fast,'set_traveler_identity',None)
             if traveler_identity is not None and configure_traveler is not None:
                 configure_traveler(*traveler_identity)

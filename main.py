@@ -687,7 +687,7 @@ class App:
         self.live_scope=scope;self.live_request=timer
         self.live_event={'used_saved_party':stored_party,'used_saved_active':saved_active is not None,
                          'capture_hidden':not stored_apply,'target':foreground,'quiet':quiet}
-        overlay_delay=0. if stored_apply else self.overlay.begin_status_capture(foreground,self.capture_roi)
+        overlay_delay=0. if stored_apply else self.overlay.begin_status_capture(foreground,self.capture_roi,quiet=quiet)
         manager=self.manager
         event=self.live_event
         self.live_progress_due=time.monotonic()+.18
@@ -773,7 +773,9 @@ class App:
                 self.live_pending.clear()
                 if timer:self.finish_timer(event.get('outcome'))
                 if event.get('modifier_notice'):self.overlay.dismiss_party_sync()
-                try:self.overlay.refresh_content()
+                try:
+                    if not (timer and quiet) or event.get('verified') or event.get('committed'):
+                        self.overlay.refresh_content()
                 finally:
                     if event.get('capture_hidden'):
                         if quiet:self.overlay.end_status_capture(quiet=True)

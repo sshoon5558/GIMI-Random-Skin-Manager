@@ -58,27 +58,32 @@ class LiveStageSwap:
 class Bitmap:
     def __init__(self, gdi, width, height):
         self.bits = ctypes.c_void_p()
-        self.dc = gdi.CreateCompatibleDC(None)
-        self.bitmap = self.previous = None
+        self.dc = self.bitmap = self.previous = None
         self.gdi = gdi
         info = struct.pack('<IiiHHIIiiII', 40, width, -height, 1, 32, 0, 0, 0, 0, 0, 0)
-        if self.dc:
-            self.bitmap = gdi.CreateDIBSection(self.dc, info, 0, ctypes.byref(self.bits), None, 0)
-            if self.bitmap:
-                self.previous = gdi.SelectObject(self.dc, self.bitmap)
-        if not self.previous or self.previous == ctypes.c_void_p(-1).value:
-            self.previous = None
+        try:
+            self.dc = gdi.CreateCompatibleDC(None)
+            if self.dc:
+                self.bitmap = gdi.CreateDIBSection(self.dc, info, 0, ctypes.byref(self.bits), None, 0)
+                if self.bitmap:
+                    self.previous = gdi.SelectObject(self.dc, self.bitmap)
+            if not self.previous or self.previous == ctypes.c_void_p(-1).value:
+                self.previous = None
+                raise OSError('Could not allocate the popup bitmap')
+        except BaseException:
             self.close()
-            raise OSError('Could not allocate the popup bitmap')
+            raise
 
     def close(self):
-        if self.previous:
-            self.gdi.SelectObject(self.dc, self.previous)
-        if self.bitmap:
-            self.gdi.DeleteObject(self.bitmap)
-        if self.dc:
-            self.gdi.DeleteDC(self.dc)
+        previous,bitmap,dc=self.previous,self.bitmap,self.dc
         self.previous = self.bitmap = self.dc = None
+        try:
+            if previous:self.gdi.SelectObject(dc,previous)
+        finally:
+            try:
+                if bitmap:self.gdi.DeleteObject(bitmap)
+            finally:
+                if dc:self.gdi.DeleteDC(dc)
 
 
 class WindowSurface:
@@ -168,17 +173,18 @@ class WindowSurface:
                 or (rect.right - rect.left, rect.bottom - rect.top) != (width, height)):
             raise OSError('The popup layout is not ready to capture')
         bitmap = Bitmap(self.gdi, width, height)
-        source = self.get_dc(self.owner)
+        source = None
         try:
+            source = self.get_dc(self.owner)
             if not source or not self.blit(bitmap.dc, 0, 0, width, height, source, 0, 0, 0x00cc0020):
                 raise OSError('Could not capture the popup surface')
             self.flush()
             raw = ctypes.string_at(bitmap.bits, width * height * 4)
             image = Image.frombytes('RGB', (width, height), raw, 'raw', 'BGRX')
         finally:
-            if source:
-                self.release_dc(self.owner, source)
-            bitmap.close()
+            try:
+                if source:self.release_dc(self.owner,source)
+            finally:bitmap.close()
         if header is not None and image.getpixel((0, 0)) != ImageColor.getrgb(header):
             raise OSError('The popup surface did not contain a completed title bar')
         if backdrop is None:

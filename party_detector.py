@@ -425,9 +425,15 @@ class PartyDetector:
         multi=mode is not None
         slots, diagnostics = infer_party_layout(image, self.layout, self.number_templates)
         if slots is None and self.dynamic_hud:
-            def active_check(im, rows):
+            def active_check(im, rows, expected=None):
                 a=choose_active([arrow_score(crop(im,r['arrow']),self.template) for r in rows],self.layout['arrow_threshold'],self.layout['arrow_margin'])
                 b=choose_dark_number([number_brightness(crop(im,r['number'])) for r in rows],self.layout.get('number_margin',30.),self.layout.get('number_other_min',225.))
+                if expected is not None:
+                    if a != expected or b != expected:return False
+                    gray=cv2.cvtColor(im,cv2.COLOR_BGR2GRAY)
+                    rect=rows[expected-1]['number']
+                    return all(number_template_score(gray,rect,digit)<.85
+                               for i,digit in enumerate(self.number_templates,1) if i!=expected)
                 return a is not None and (b is None or a==b)
             aligned, info = find_alignment(image,self.layout,self.number_templates,slots_for_count,infer_party_layout,active_check,cache=self._geometry_cache if self.geometry_cache else None,mode=mode)
             if aligned is not None:

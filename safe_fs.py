@@ -15,6 +15,12 @@ def is_link(path):
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, 'st_file_attributes', 0) & 0x400)
 
 
+def is_plain_directory(entry):
+    """Check a scandir entry without following symbolic links or junctions."""
+    return (entry.is_dir(follow_symlinks=False)
+            and (os.name != 'nt' or not entry.stat(follow_symlinks=False).st_file_attributes & 0x400))
+
+
 def checked_path(root, path):
     """Accept only actual descendants through ordinary directory components."""
     root, path = Path(root), Path(path)

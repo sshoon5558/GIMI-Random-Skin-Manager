@@ -1,7 +1,7 @@
-
+import os
 import random
 
-from safe_fs import checked_path, is_link
+from safe_fs import checked_path, is_link, is_plain_directory
 from skin_database import DISABLED, original_name, is_disabled, skin_parent
 from skin_scope import SkinScope, enabled_skins
 from transaction_manager import TransactionManager
@@ -26,15 +26,16 @@ class SkinManager:
         parents = {skin_parent(info,skin) for skin in expected} or {info['folder_name']}
         for parent in sorted(parents,key=str.casefold):
             character_path=checked_path(self.mods_path,self.mods_path/parent)
-            for folder in character_path.iterdir():
-                if folder.name.startswith(("__GIMI_TEMP_", "__GIMI_ROLLBACK_")):
-                    raise RuntimeError(f"{character}: 중단된 폴더 작업을 먼저 확인하세요.")
-                name=original_name(folder)
-                if name in expected and skin_parent(info,name)==parent and folder.is_dir() and not is_link(folder):
-                    folders.append(folder)
+            with os.scandir(character_path) as entries:
+                for entry in entries:
+                    if entry.name.startswith(("__GIMI_TEMP_", "__GIMI_ROLLBACK_")):
+                        raise RuntimeError(f"{character}: 중단된 폴더 작업을 먼저 확인하세요.")
+                    name=original_name(entry)
+                    if name in expected and skin_parent(info,name)==parent and is_plain_directory(entry):
+                        folders.append((name,character_path/entry.name))
 
-        found = {original_name(f) for f in folders}
-        if len({name.casefold() for name in map(original_name, folders)}) != len(folders):
+        found = {name for name,_ in folders}
+        if len({name.casefold() for name,_ in folders}) != len(folders):
             raise RuntimeError(f"{character}: 중복 스킨 폴더")
 
         if found != expected:
@@ -43,7 +44,7 @@ class SkinManager:
                 "먼저 새로고침하세요."
             )
 
-        return folders
+        return [folder for _,folder in folders]
 
     def preview_folder(self,character,skin):
         info=self.db.data["characters"][character]

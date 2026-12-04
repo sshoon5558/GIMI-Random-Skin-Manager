@@ -90,7 +90,7 @@ def main():
     from build_path_policy import check_build_root
     check_build_root(ROOT)
     os.chdir(ROOT)
-    archive_path=ROOT/'dist'/'Random Skin Manager v4.23 Fast Apply RC12.27 Windows x64.zip'
+    archive_path=ROOT/'dist'/'Random Skin Manager v4.23 Fast Apply RC12.30 Windows x64.zip'
     if archive_path.exists():raise FileExistsError(f'Move the previous build ZIP before rebuilding: {archive_path}')
     # Validate before touching dist. No automatic installs/updates.
     for package in ('rapidocr','onnxruntime','opencv-python','numpy','Pillow','mss','psutil','pywin32','rapidfuzz','pyinstaller'):

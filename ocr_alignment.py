@@ -30,6 +30,29 @@ def offset_scores(gray, rect, template, limit=LIMIT):
     return out
 
 
+def recover_translucent_four(image, layout, scores, nearby, templates, strict_layout, active_check):
+    """Use three exact digit anchors when only the translucent active digit is weak."""
+    supported = nearby >= NUMBER_MIN
+    positions = np.flatnonzero(np.count_nonzero(supported, axis=0) == 3)
+    if (not len(positions) or positions[-1]-positions[0] > 12
+            or np.any(np.diff(positions) != 1)):
+        return None
+    strong = supported[:,positions[0]]
+    if not np.all(supported[:,positions] == strong[:,None]):
+        return None
+    missing = int(np.flatnonzero(~strong)[0])
+    best = max(positions, key=lambda i: (scores[strong,i].min(),
+                                        nearby[strong,i].min(), -abs(i-LIMIT)))
+    dy = int(best)-LIMIT
+    rows = shift_slots(layout['slots'],dy)
+    _, diagnostics = strict_layout(image,{**layout,'slots':rows},templates)
+    if any(score < NUMBER_MIN for i,score in enumerate(diagnostics['4']) if strong[i]):
+        return None
+    if not active_check(image,rows,missing+1):
+        return None
+    return (rows,diagnostics,dy),missing+1
+
+
 def find_alignment(image, layout, templates, slots_for_count, strict_layout, active_check, cache=None, mode=None):
     """Find a unique count and a compact peak at a common offset; strictly recheck.
 
@@ -70,14 +93,24 @@ def find_alignment(image, layout, templates, slots_for_count, strict_layout, act
                 if int(group[-1]-group[0])>12:
                     return None,{'status':'ambiguous_offset','candidates':summary}
                 options.append((n,dy))
+    # The last score matrix describes the four-person layout. Try it only if
+    # normal matching found no candidate or a three-row prefix it would reject.
+    partial = False
+    if len(options)==1:
+        n,dy=options[0]
+        first_y=slots_for_count(layout,n)[0]['number'][1]+dy
+        partial=any(abs(first_y-slots_for_count(layout,m)[0]['number'][1])<=LIMIT+1 for m in range(n+1,5))
+    if not options or (partial and n==3):
+        recovered=recover_translucent_four(image,layout,a,near,templates,strict_layout,active_check)
+        if recovered is not None:
+            result,slot=recovered
+            return result,{'status':'aligned_translucent','recovered_slot':slot,'candidates':summary}
     if len(options)!=1:
         return None,{'status':('ambiguous_offset' if len({n for n,_ in options})==1 else 'ambiguous_count') if options else 'no_common_offset','candidates':summary}
-    n,dy=options[0]
     # A shorter party shifted upward can be geometrically indistinguishable
     # from the prefix of a longer party shifted downward with an occluded last
     # number. Without positive evidence of the count, refuse this overlap.
-    first_y=slots_for_count(layout,n)[0]['number'][1]+dy
-    if any(abs(first_y-slots_for_count(layout,m)[0]['number'][1])<=LIMIT+1 for m in range(n+1,5)):
+    if partial:
         return None,{'status':'ambiguous_partial_count','candidate_offset_y':dy,'candidates':summary}
     moved={**layout,'slots':shift_slots(layout['slots'],dy)}
     slots,diag=strict_layout(image,moved,templates)

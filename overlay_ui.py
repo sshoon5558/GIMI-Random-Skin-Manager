@@ -175,6 +175,7 @@ class Overlay:
         self.last_visible_stage=0
         self.pointer_blocked=False
         self.sync_window=None;self.sync_tooltip=None;self.sync_dismiss_job=None
+        self.capture_status_windows=[]
         self.sync_capture_bounds=None;self.sync_detail=''
         for event in ('<ButtonPress>','<ButtonRelease>','<MouseWheel>','<Motion>','<Enter>','<KeyPress>'):
             self.root.bind_class(OUTGOING_PAGE,event,lambda _: 'break')
@@ -449,15 +450,27 @@ class Overlay:
     def skin_modifier_status(self,message,hint):
         self.party_sync_status(message,hint,'',True,controls=False)
 
-    def begin_status_capture(self,meta,roi):
+    def capture_overlaps(self,window):
+        if window is None or not window.winfo_viewable():return False
+        width,height,x,y=self.stage_geometry if window is self.win and self.stage_geometry is not None else (
+            window.winfo_width(),window.winfo_height(),window.winfo_rootx(),window.winfo_rooty())
+        left,top,right,bottom=self.sync_capture_bounds
+        return x<right and x+width>left and y<bottom and y+height>top
+
+    def begin_status_capture(self,meta,roi,*,quiet=False):
         l,t,r,b=meta['client_rect_screen']
         x,y,u,v=roi
         self.sync_capture_bounds=(l+(r-l)*x,t+(b-t)*y,l+(r-l)*u,t+(b-t)*v)
-        hidden=self.sync_window is not None and self.place_party_sync_window(self.sync_window)
-        if self.sync_tooltip is not None:
-            hidden=self.place_party_sync_window(self.sync_tooltip,detail=True) or hidden
-        delay=self.hide_capture(meta,roi)
-        if hidden:
+        self.capture_status_windows=[]
+        for window,detail in ((self.sync_window,False),(self.sync_tooltip,True)):
+            if window is not None and (not quiet or self.capture_overlaps(window)):
+                if self.place_party_sync_window(window,detail=detail):
+                    self.capture_status_windows.append(window)
+        delay=0.
+        # A quiet timer should only touch windows that can interfere with capture.
+        if not quiet or self.capture_overlaps(self.win) or self.capture_overlaps(self.toast):
+            delay=self.hide_capture(meta,roi,quiet=quiet)
+        if self.capture_status_windows:
             self.root.update_idletasks()
             try:
                 if ctypes.windll.dwmapi.DwmFlush()==0:return delay
@@ -468,9 +481,12 @@ class Overlay:
 
     def end_status_capture(self,*,quiet=False):
         self.sync_capture_bounds=None
+        restore=self.capture_status_windows
+        self.capture_status_windows=[]
         if self.capture_hidden:self.show_capture(quiet=quiet)
-        if self.sync_window is not None:self.place_party_sync_window(self.sync_window)
-        if self.sync_tooltip is not None:self.place_party_sync_window(self.sync_tooltip,detail=True)
+        for window,detail in ((self.sync_window,False),(self.sync_tooltip,True)):
+            if window is not None and (not quiet or window in restore):
+                self.place_party_sync_window(window,detail=detail)
     def pointer_inside(self):
         try:
             x,y=self.win.winfo_pointerxy()
@@ -490,14 +506,16 @@ class Overlay:
             if blocked:self.close_all_menu()
         return not blocked
 
-    def hold_on_hover(self):
+    def hold_on_hover(self,*,pointer_ready=None):
         return (self.display_mode in ('fade','hide') and self.stage in (1,2)
-                and not self.capture_hidden and self.sync_pointer() and self.pointer_inside())
+                and not self.capture_hidden
+                and (self.sync_pointer() if pointer_ready is None else pointer_ready)
+                and self.pointer_inside())
     def hover_tick(self):
         try:
-            self.sync_pointer()
+            pointer_ready=self.sync_pointer()
             self.poll_all_menu()
-            inside=self.hold_on_hover()
+            inside=self.hold_on_hover(pointer_ready=pointer_ready)
             if inside:
                 if self.body_hidden or not getattr(self,'hover_held',False) or (
                         not self.live_alpha_held and getattr(self,'last_alpha',None)!=self.effective_alpha()):self.activity()
@@ -822,15 +840,15 @@ class Overlay:
         if self.anchor is not None:
             x,y=left+self.anchor[0],top+self.anchor[1]
         return max(left,min(right-w,x)),max(top,min(bottom-h,y))
-    def hide_capture(self,meta=None,roi=(0.,0.,1.,1.)):
+    def hide_capture(self,meta=None,roi=(0.,0.,1.,1.),*,quiet=False):
         self.close_all_menu()
         self.clicks.cancel()
         self.action_clicks.cancel()
+        self.capture_fade_deadline=self.fade_deadline if quiet else None
         self.cancel_fade()
         self.cancel_character_travel()
         self.stop_window_motion(finish=True)
         self.capture_hidden=True
-        self.capture_window_was_visible=self.win.winfo_viewable()
         self.wheel_visible_since=self.party_focus_request=None
         self.toast_pending=None
         had_toast=self.toast is not None and self.toast.winfo_viewable()
@@ -842,6 +860,7 @@ class Overlay:
             a,c,d,e=roi
             visible=(x<l+(r-l)*d and x+self.win.winfo_width()>l+(r-l)*a
                      and y<t+(b-t)*e and y+self.win.winfo_height()>t+(b-t)*c)
+        self.capture_window_withdrawn=visible
         if visible:
             self.win.withdraw()
         if not (visible or had_toast):
@@ -859,10 +878,18 @@ class Overlay:
         msg=self.toast_pending
         self.toast_pending=None
         if quiet:
-            if self.stage>=0 and self.capture_window_was_visible:
-                self.show_window()
-                self.mark_window_open()
-                self.arm_fade()
+            if self.stage<0:return
+            # Time spent reading the HUD still counts towards the original fade.
+            deadline=self.capture_fade_deadline
+            if deadline is not None and self.display_mode!='pin':
+                now=time.monotonic()
+                if now>=deadline:
+                    self.fade(begun=now-FADE_DURATION-.001)
+                else:
+                    self.fade_deadline=deadline
+                    self.fade_job=self.win.after(max(1,round((deadline-now)*1000)),self.fade)
+            if self.capture_window_withdrawn and self.stage>=0:self.show_window()
+            self.mark_window_open()
             return
         if self.stage<0:
             if not msg:return
@@ -3569,6 +3596,9 @@ class Overlay:
 
     def clear_icon_entry_sources(self):
         # File/crop edits supersede any pending reads of the old pixels.
+        if self.icon_entry_poll is not None:
+            self.root.after_cancel(self.icon_entry_poll)
+            self.icon_entry_poll=None
         for job in self.icon_entry_jobs.values():job.cancel()
         self.icon_entry_jobs.clear()
         self.icon_entry_sources.clear()
@@ -3582,18 +3612,19 @@ class Overlay:
 
     def close_party_decoder(self,event):
         if event.widget is self.root:
+            self.clear_icon_entry_sources()
             self.party_decoder.shutdown(wait=False,cancel_futures=True)
 
     def queue_party_sources(self,canvas):
         if canvas.preview_job is not None or self.layout_preparing:return
         pending=canvas.party_preview_queue
-        future=None
         source_key=None
         state=None
 
         def load():
-            nonlocal future,source_key,state
+            nonlocal source_key,state
             if canvas is not self.icon_canvas or not canvas.winfo_exists():return
+            future=getattr(canvas,'preview_future',None)
             if future is not None:
                 if not future.done():
                     canvas.preview_job=self.root.after(self.motion_delay(),load)
@@ -3601,6 +3632,7 @@ class Overlay:
                 try:pixels=future.result()
                 except Exception:pixels=None
                 future=None
+                canvas.preview_future=None
                 if self.pending_icon_skin is None or self.pending_icon_skin[0]!=state['cid']:
                     canvas.party_sources[source_key]=pixels
                     if len(canvas.party_sources)>48:canvas.party_sources.popitem(last=False)
@@ -3627,7 +3659,8 @@ class Overlay:
                         if path:
                             edge=max(128,self.party_detail_canvas.winfo_width())
                             mods=self.app.manager.mods_path
-                            future=self.preview_decoder().submit(Overlay.decode_party_source,path,kind,box,edge,mods)
+                            future=canvas.preview_future=self.preview_decoder().submit(
+                                Overlay.decode_party_source,path,kind,box,edge,mods)
                         else:
                             canvas.party_sources[source_key]=None
                             if len(canvas.party_sources)>48:canvas.party_sources.popitem(last=False)
@@ -4119,6 +4152,10 @@ class Overlay:
         if job is not None:
             self.root.after_cancel(job)
             canvas.preview_job=None
+        future=getattr(canvas,'preview_future',None)
+        if future is not None:
+            future.cancel()
+            canvas.preview_future=None
 
     def show_character_position(self,canvas,position):
         starting=self.visual_position is None

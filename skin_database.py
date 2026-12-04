@@ -1,10 +1,11 @@
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
 from datetime import datetime
-from safe_fs import atomic_json, is_link, mod_files
+from safe_fs import atomic_json, is_link, is_plain_directory, mod_files
 from transaction_manager import TransactionManager
 from traveler_identity import (
     GENERIC_TRAVELER, TRAVELER_ASSET_IDS, TRAVELER_NAMES, folder_traveler_variants,
@@ -135,9 +136,11 @@ class SkinDatabase:
         return any(p.suffix.lower()=='.ini' for p in mod_files(folder))
 
     def skin_directories(self,parent):
-        for folder in sorted(parent.iterdir(),key=lambda path:path.name.casefold()):
-            if is_link(folder) or not folder.is_dir():continue
-            if folder.name.startswith(("__GIMI_TEMP_", "__GIMI_ROLLBACK_")):
+        with os.scandir(parent) as entries:
+            folders=sorted((entry.name for entry in entries if is_plain_directory(entry)),key=str.casefold)
+        for name in folders:
+            folder=parent/name
+            if name.startswith(("__GIMI_TEMP_", "__GIMI_ROLLBACK_")):
                 raise RuntimeError(f"중단된 폴더 작업을 확인하세요: {folder}")
             if self.has_ini(folder):yield folder
 
@@ -199,12 +202,11 @@ class SkinDatabase:
         inaccessible = set()
         self.unresolved_traveler_skins=0
 
-        roots=sorted(self.mods_path.iterdir(),key=lambda path:(
-            traveler_key(path.name) in GENERIC_TRAVELER,path.name.casefold()))
-        for character_folder in roots:
-
-            if is_link(character_folder) or not character_folder.is_dir():
-                continue
+        with os.scandir(self.mods_path) as entries:
+            roots=sorted((entry.name for entry in entries if is_plain_directory(entry)),key=lambda name:(
+                traveler_key(name) in GENERIC_TRAVELER,name.casefold()))
+        for name in roots:
+            character_folder=self.mods_path/name
             if traveler_key(character_folder.name) in GENERIC_TRAVELER:
                 try:
                     for cid,parent,skins in self.traveler_sources(character_folder):
