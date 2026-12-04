@@ -4,13 +4,17 @@
 
 ## 사용 모습
 
-**[단축키로 스킨 바꾸기 · MP4](assets/demo-hotkey.mp4)**
+<br>
 
-[![게임 중 스킨이 바뀌는 장면](assets/demo-hotkey.jpg)](assets/demo-hotkey.mp4)
+**[단축키로 스킨 바꾸기]**
 
-**[미리보기에서 스킨 고르기 · MP4](assets/demo-preview.mp4)**
+[![게임 중 스킨이 바뀌는 장면](assets/demo-hotkey.jpg)](https://github.com/user-attachments/assets/cd78090f-630e-4628-9507-2aecc618b184)
 
-[![미리보기를 보며 스킨을 고르는 장면](assets/demo-preview.jpg)](assets/demo-preview.mp4)
+<br>
+
+**[미리보기에서 스킨 고르기]**
+
+[![미리보기를 보며 스킨을 고르는 장면](assets/demo-preview.jpg)](https://github.com/user-attachments/assets/9a1bccc2-3847-4a24-8dde-7f6be7262838)
 
 ## 시작하기
 
