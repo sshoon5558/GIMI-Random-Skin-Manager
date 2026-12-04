@@ -8,13 +8,13 @@
 
 **[단축키로 스킨 바꾸기]**
 
-[![게임 중 스킨이 바뀌는 장면](assets/demo-hotkey.jpg)](https://github.com/user-attachments/assets/cd78090f-630e-4628-9507-2aecc618b184)
+[![게임 중 스킨이 바뀌는 장면](assets/demo-hotkey.jpg)](https://github.com/user-attachments/assets/1cfafef9-e560-4d54-93f2-12f401cbc38f)
 
 <br>
 
 **[미리보기에서 스킨 고르기]**
 
-[![미리보기를 보며 스킨을 고르는 장면](assets/demo-preview.jpg)](https://github.com/user-attachments/assets/9a1bccc2-3847-4a24-8dde-7f6be7262838)
+[![미리보기를 보며 스킨을 고르는 장면](assets/demo-preview.jpg)](https://github.com/user-attachments/assets/0a66efc0-4825-43f2-a7f4-680375878d57)
 
 ## 시작하기
 
