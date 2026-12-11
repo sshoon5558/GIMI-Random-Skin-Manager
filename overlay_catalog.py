@@ -4,8 +4,12 @@ import json
 import math
 import re
 import time
+from functools import lru_cache
 from skin_database import DISABLED, original_name, is_disabled
-from transaction_manager import TransactionManager
+from transaction_manager import TransactionManager, transaction_lock
+from fast_switch import (LEGACY_PACK_NAME, PACK_NAME, address_blocks, is_pack_name, known_pack,
+                         pack_member_names, pack_names)
+from safe_fs import checked_path, recycle_folder
 from traveler_identity import (
     GENERIC_TRAVELER, TRAVELER_ASSET_IDS, TRAVELER_NAMES, folder_traveler_variants, traveler_key,
 )
@@ -37,8 +41,9 @@ def skin_title(info, skin, *, alternate=False):
     if skin is None:return '기본 스킨'
     alias=metadata(info,skin).get('alias','')
     alias=alias.strip() if isinstance(alias,str) else ''
-    if alternate:return skin if alias else '별칭 없음'
-    return alias or skin
+    title=PACK_NAME if skin==LEGACY_PACK_NAME else skin
+    if alternate:return title if alias else '별칭 없음'
+    return alias or title
 
 
 def display_skin(db,cid,skin):
@@ -70,11 +75,15 @@ def reloaded_skin(info):
     return skin if isinstance(skin,str) and skin in info['known_skins'] else None
 
 
-def record_applied(db,selected,*,reloaded=None):
+def record_applied(db,selected,*,reloaded=None,pack_variants=None,pack_digests=None):
     entries=db.data['characters']
+    pack_digests=pack_digests or {}
     changed={cid:skin for cid,skin in (reloaded or {}).items()
-             if cid in entries and reloaded_skin(entries[cid])!=skin}
-    targets=(selected.keys() | changed.keys()) & entries.keys()
+             if cid in entries and (entries[cid].get('overlay_reloaded_skin')!=skin
+                                    or entries[cid].get('overlay_loaded_pack_digest')!=pack_digests.get(cid)
+                                    or entries[cid].get('overlay_reserved_pack_blocks'))}
+    pack_variants=pack_variants or {}
+    targets=(selected.keys() | changed.keys() | pack_variants.keys()) & entries.keys()
     if not targets:return
     old={cid:copy.deepcopy(entries[cid]) for cid in targets}
     now=time.time_ns()
@@ -86,8 +95,13 @@ def record_applied(db,selected,*,reloaded=None):
                 info.setdefault('overlay_skins',{}).setdefault(skin,{})['applied']=now
             info['overlay_last_applied']=skin
         for cid,skin in changed.items():
+            entries[cid].pop('overlay_reserved_pack_blocks',None)
             if skin is None:entries[cid].pop('overlay_reloaded_skin',None)
             else:entries[cid]['overlay_reloaded_skin']=skin
+            if pack_digests.get(cid):entries[cid]['overlay_loaded_pack_digest']=pack_digests[cid]
+            else:entries[cid].pop('overlay_loaded_pack_digest',None)
+        for cid in pack_variants.keys() & entries.keys():
+            entries[cid]['overlay_pack_variant']=pack_variants[cid]
         db.save()
     except Exception:
         entries.update(old);raise
@@ -98,14 +112,36 @@ def validate_name(name):
         raise ValueError('사용할 수 없는 폴더 이름')
 
 
-def rename_skin(manager,model,store,cid,old,new,alias):
+def remap_package_member(manager,cid,old,new):
+    if is_pack_name(old):return
+    info=manager.db.data['characters'][cid]
+    for name in pack_names(info):
+        pack=known_pack(manager,cid,name)
+        if pack is None:continue
+        current=pack_member_names(manager,cid,pack)
+        if old not in current:continue
+        updated=[new if member==old else None if member==new else member for member in current]
+        info.setdefault('overlay_pack_member_names',{})[pack.digest]={
+            original:member for original,member in zip(pack.skins,updated) if original!=member}
+    variant=info.get('overlay_pack_variant')
+    if isinstance(variant,dict) and variant.get('skin')==old:
+        if new is None:info.pop('overlay_pack_variant')
+        else:variant['skin']=new
+
+
+def rename_skin(manager,model,store,cid,old,new,alias,*,package_migration=False):
     validate_name(new)
+    if (is_pack_name(old) or is_pack_name(new)) and old!=new and not (
+            package_migration and old==LEGACY_PACK_NAME and new==PACK_NAME):
+        raise ValueError('자동 생성된 스킨 패키지에는 고정 이름을 사용합니다.')
     info=manager.db.data['characters'][cid];snapshot=copy.deepcopy(info)
     if old not in info['known_skins']:raise ValueError('삭제된 스킨')
     if any(n!=old and n.casefold()==new.casefold() for n in info['known_skins']):raise ValueError('중복 폴더명')
     matches=[p for p in manager.get_folders(cid) if original_name(p)==old]
     if len(matches)!=1:raise ValueError('폴더 상태가 모호합니다')
     src=matches[0];target=src.with_name((DISABLED if is_disabled(src) else '')+new)
+    if package_migration and (not is_disabled(src) or info.get('overlay_reloaded_skin')==old):
+        raise ValueError('게임에서 사용 중인 스킨 패키지입니다.')
     shared_traveler=(cid in TRAVELER_NAMES and src.parent.parent==manager.mods_path
                      and traveler_key(src.parent.name) in GENERIC_TRAVELER)
     if shared_traveler and old!=new:
@@ -125,14 +161,16 @@ def rename_skin(manager,model,store,cid,old,new,alias):
             if 'skin_parents' in info:info['skin_parents'][new]=info['skin_parents'].pop(old)
             info['known_skins']=sorted([new if n==old else n for n in info['known_skins']],key=str.casefold)
             info['excluded_skins']=[new if n==old else n for n in info['excluded_skins']]
-            for key in ('preferred_skin','overlay_last_applied','overlay_reloaded_skin'):
+            for key in ('preferred_skin','overlay_last_applied','overlay_reloaded_skin','overlay_pack_previous'):
                 if info.get(key)==old:info[key]=new
             meta=info.setdefault('overlay_skins',{})
             if old in meta:meta[new]=meta.pop(old)
             store.rename(cid,old,new);store_saved=True
-        details=info.setdefault('overlay_skins',{}).setdefault(new,{})
-        details.update(alias=alias.strip(),edited=time.time_ns())
-        if shared_traveler and moved:details['traveler_identity']=cid
+            remap_package_member(manager,cid,old,new)
+        if not package_migration or shared_traveler:
+            details=info.setdefault('overlay_skins',{}).setdefault(new,{})
+            if not package_migration:details.update(alias=alias.strip(),edited=time.time_ns())
+            if shared_traveler and moved:details['traveler_identity']=cid
         manager.db.save();db_saved=True
     except Exception as exc:
         info.clear();info.update(snapshot);errors=[]
@@ -150,12 +188,58 @@ def rename_skin(manager,model,store,cid,old,new,alias):
         if errors:raise RuntimeError(f'{exc}; 복구 실패: {errors}') from exc
         raise
     if model.previous.get(cid)==old:model.previous[cid]=new
-    if moved and (scope is None or scope.applies(cid)):model.pending.add(cid)
+    if moved:
+        for key,value in tuple(manager.fast_switch_selected.items()):
+            if key[0]==cid and value==old:manager.fast_switch_selected[key]=new
+    if moved and not package_migration and (scope is None or scope.applies(cid)):model.pending.add(cid)
     return new
 
 
-def carousel_skins(info,current):
-    names=[None]+[n for n in info['known_skins'] if n not in info['excluded_skins'] or n==current]
+def delete_skin(manager,model,store,cid,skin):
+    info=manager.db.data['characters'][cid]
+    folder=manager.preview_folder(cid,skin)
+    if folder is None:raise ValueError('스킨 폴더가 없거나 경로가 모호합니다.')
+    with transaction_lock(manager.mods_path):
+        if manager.preview_folder(cid,skin)!=folder:raise ValueError('스킨 폴더 위치가 바뀌었습니다.')
+        folder=checked_path(manager.mods_path,folder)
+        active=not is_disabled(folder)
+        reloaded=info.get('overlay_reloaded_skin')==skin
+        pack=known_pack(manager,cid,skin) if reloaded and is_pack_name(skin) else None
+        recycle_folder(folder)
+        if folder.exists():raise OSError('스킨 폴더가 이동되지 않았습니다.')
+    if pack is not None and pack.address is not None:
+        info.setdefault('overlay_reserved_pack_blocks',[]).extend(address_blocks(pack.address,pack.skins))
+    if reloaded and (not is_pack_name(skin) or (pack is not None and pack.address is not None)):
+        info.pop('overlay_reloaded_skin',None)
+        info.pop('overlay_loaded_pack_digest',None)
+    info['known_skins'].remove(skin)
+    remap_package_member(manager,cid,skin,None)
+    if skin in info['excluded_skins']:info['excluded_skins'].remove(skin)
+    for key in ('skin_parents','overlay_skins'):
+        if key in info:info[key].pop(skin,None)
+    for key in ('preferred_skin','overlay_last_applied','overlay_pack_previous'):
+        if info.get(key)==skin:info[key]=None
+    if model.previous.get(cid)==skin:model.previous[cid]=None
+    if active:model.pending.add(cid)
+    errors=[]
+    for save in (lambda:manager.scope.forget_skin(cid,skin),manager.db.save,lambda:store.forget(cid,skin)):
+        try:save()
+        except (OSError,ValueError,RuntimeError) as exc:errors.append(str(exc))
+    return errors
+
+
+@lru_cache(maxsize=512)
+def collection_skin_order(names, pack_members=frozenset()):
+    def key(name):
+        if not is_pack_name(name):return (1 if name in pack_members else 2),0,False,name.casefold()
+        index=1 if name in (PACK_NAME,LEGACY_PACK_NAME) else int(name[len(PACK_NAME):])
+        return 0,index,name==LEGACY_PACK_NAME,name.casefold()
+    return tuple(sorted(names,key=key))
+
+
+def carousel_skins(info,current,*,pack_members=frozenset()):
+    names=[None]+[n for n in collection_skin_order(tuple(info['known_skins']),pack_members)
+                  if n not in info['excluded_skins'] or n==current]
     return names if current in names else names+[current]
 
 

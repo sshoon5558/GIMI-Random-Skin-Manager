@@ -1,13 +1,27 @@
 """Game-client capture and local RapidOCR setup."""
 import ctypes
+from contextlib import contextmanager, nullcontext
+from functools import partial
 
 
-def capture_party(roi, executables):
+def set_capture_dpi():
     # Call before importing screen/window libraries on Windows.
     try:
         ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except (AttributeError, OSError):
         pass
+
+
+@contextmanager
+def reuse_party_capture():
+    set_capture_dpi()
+    import mss
+    with mss.mss() as screen:
+        yield partial(capture_party,screen=screen)
+
+
+def capture_party(roi, executables, *, screen=None):
+    if screen is None:set_capture_dpi()
     import cv2
     import mss
     import numpy as np
@@ -44,7 +58,7 @@ def capture_party(roi, executables):
         raise RuntimeError('캡처 영역이 너무 작습니다.')
     if region['width']*region['height'] > 24_000_000:
         raise ValueError('게임 캡처의 최대 픽셀 수를 초과했습니다.')
-    with mss.mss() as sct:
+    with (mss.mss() if screen is None else nullcontext(screen)) as sct:
         desktop = sct.monitors[0]
         if (region['left'] < desktop['left'] or region['top'] < desktop['top']
             or region['left']+region['width'] > desktop['left']+desktop['width']

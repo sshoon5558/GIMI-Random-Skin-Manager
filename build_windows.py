@@ -14,6 +14,8 @@ from build_path_policy import APP_NAME
 
 ROOT=Path(__file__).resolve().parent
 NAME=APP_NAME
+PACKAGES=('rapidocr','onnxruntime','opencv-python','numpy','Pillow','mss','psutil',
+          'pywin32','rapidfuzz','pyinstaller','watchdog')
 
 
 def stage_models():
@@ -64,6 +66,23 @@ def run(*args):
     subprocess.run([str(x) for x in args],cwd=ROOT,check=True)
 
 
+def installed_versions():
+    versions={}
+    for package in PACKAGES:
+        try:
+            versions[package]=md.version(package)
+        except md.PackageNotFoundError:
+            if package=='watchdog':
+                command='python -m pip install "watchdog>=4,<7"'
+            else:
+                command='python -m pip install -r requirements_ocr_release.txt'
+            raise SystemExit(f'빌드에 필요한 Python 모듈이 없습니다 · {package}\n'
+                             f'이 명령을 실행한 뒤 build_windows.cmd를 다시 실행하세요.\n{command}\n'
+                             f'현재 빌드 Python · {sys.executable}') from None
+        print(package,versions[package],flush=True)
+    return versions
+
+
 def collect_notices(dest):
     dest.mkdir(exist_ok=True)
     records=[]
@@ -90,17 +109,16 @@ def main():
     from build_path_policy import check_build_root
     check_build_root(ROOT)
     os.chdir(ROOT)
-    archive_path=ROOT/'dist'/'Random Skin Manager v4.23 Fast Apply RC12.30 Windows x64.zip'
+    archive_path=ROOT/'dist'/'Random Skin Manager v4.23 Fast Apply RC12.44-Field-Test13 Windows x64.zip'
     if archive_path.exists():raise FileExistsError(f'Move the previous build ZIP before rebuilding: {archive_path}')
     # Validate before touching dist. No automatic installs/updates.
-    for package in ('rapidocr','onnxruntime','opencv-python','numpy','Pillow','mss','psutil','pywin32','rapidfuzz','pyinstaller'):
-        print(package,md.version(package),flush=True)
+    versions=installed_versions()
     run(sys.executable,'-m','pip','check')
     stage_models()
     run(sys.executable,'-m','PyInstaller','--clean','--noconfirm',str(ROOT/'RSM.spec'))
     dist=ROOT/'dist'/NAME
     shutil.copy2(ROOT/'USER_README_KO.txt',dist/'README.txt')
-    (dist/'build_versions.json').write_text(json.dumps({n:md.version(n) for n in ('rapidocr','onnxruntime','opencv-python','numpy','Pillow','mss','psutil','pywin32','rapidfuzz','pyinstaller')},indent=2),encoding='utf8')
+    (dist/'build_versions.json').write_text(json.dumps(versions,indent=2),encoding='utf8')
     collect_notices(dist/'third_party_notices')
     # Publish the ZIP only after archive creation completes successfully.
     with tempfile.TemporaryDirectory(prefix='rsm-archive-',dir=dist.parent) as tmp:

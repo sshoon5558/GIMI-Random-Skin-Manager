@@ -6,7 +6,7 @@ root = Path(SPECPATH)
 sys.path.insert(0, str(root))
 from build_path_policy import APP_NAME, check_collect_paths
 datas = [(str(root/'ocr_layout'),'ocr_layout'), (str(root/'character_names.json'),'.'), (str(root/'RSM.ico'),'.'),
-         (str(root/'build_models'),'ocr_models')]
+         (str(root/'build_models'),'ocr_models'), (str(root/'rsm_pack_preview.png'),'.')]
 datas += collect_data_files('rapidocr', excludes=['models/**','**/*.onnx']) + copy_metadata('rapidocr')
 datas += copy_metadata('onnxruntime')
 # Only CPU ONNX Runtime is required. Keep Python code for the installed RapidOCR

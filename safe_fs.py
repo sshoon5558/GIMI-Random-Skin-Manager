@@ -73,3 +73,36 @@ def atomic_json(path, data, *, durable=False):
     finally:
         try:Path(temporary).unlink(missing_ok=True)
         except OSError:pass
+
+
+def atomic_bytes(path,data):
+    path=Path(path)
+    fd,temporary=tempfile.mkstemp(prefix='.rsm-',suffix='.tmp',dir=path.parent)
+    try:
+        with os.fdopen(fd,'wb') as file:
+            file.write(data)
+        retry_windows_io(os.replace,temporary,path)
+    finally:
+        try:Path(temporary).unlink(missing_ok=True)
+        except OSError:pass
+
+
+def recycle_folder(path):
+    """Request Windows Shell deletion with the Recycle Bin option."""
+    if os.name!='nt':raise OSError('Windows에서만 스킨을 휴지통으로 보낼 수 있습니다.')
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class FileOperation(c.Structure):
+        _fields_=[('hwnd',w.HWND),('function',w.UINT),('source',w.LPCWSTR),('target',w.LPCWSTR),
+                  ('flags',w.WORD),('aborted',w.BOOL),('mapping',w.HANDLE),('title',w.LPCWSTR)]
+
+    source=c.create_unicode_buffer(str(path)+'\0')
+    flags=0x0040 | 0x0010 | 0x0004 | 0x0400  # ALLOWUNDO, NOCONFIRMATION, SILENT, NOERRORUI
+    operation=FileOperation(None,3,c.cast(source,w.LPCWSTR),None,flags,False,None,None)
+    remove=c.WinDLL('shell32').SHFileOperationW
+    remove.argtypes=[c.POINTER(FileOperation)]
+    remove.restype=c.c_int
+    result=remove(c.byref(operation))
+    if operation.aborted:raise OSError('스킨 삭제가 취소되었습니다.')
+    if result:raise OSError(f'스킨 삭제에 실패했습니다. Windows 코드 {result:#x}')

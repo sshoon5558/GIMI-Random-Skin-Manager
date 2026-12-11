@@ -21,6 +21,7 @@ from ocr_geometry import expand_capture
 from app_paths import user_file
 from overlay_catalog import TRAVELER_NAMES, portrait_asset, portrait_index
 from ocr_portraits import PortraitDB
+from migoto_onfield import PROFILE_NAME, recent_onfield
 from traveler_identity import GENERIC_TRAVELER, traveler_member
 
 # Provisional acceptance thresholds, not calibrated probabilities.
@@ -245,7 +246,7 @@ class RealtimeRecognition:
     def discard_pending(self):
         self.pending = None
 
-    def _grab(self, executables, frames):
+    def _grab(self, executables, frames, raw_frame=None):
         if getattr(self.d.engine,"cancel_check",None):self.d.engine.cancel_check()
         check_deadline(self.d.engine.deadline)
         broad=self.d.layout['roi'];start=time.monotonic()
@@ -270,6 +271,7 @@ class RealtimeRecognition:
         else:fallback=False
         self.capture_checks.append({'roi':actual,'pixels':pixels,'grab_ms':round(grab_ms,2),'fallback_full':fallback})
         if frames is not None:frames.append((im,meta))
+        if raw_frame is not None:raw_frame[:]=[im]
         if getattr(self.d.engine,"cancel_check",None):self.d.engine.cancel_check()
         check_deadline(self.d.engine.deadline)
         return hud,meta
@@ -347,7 +349,19 @@ class RealtimeRecognition:
         cid=self.traveler_identity[0] or cid
         return Evidence(cid, TRAVELER_NAMES[cid], '', best['score'], 'portrait', True)
 
-    def capture_live(self, executables, scope, *, force_ocr=False, on_hud_ready=None):
+    def current_render_hint(self, evidence):
+        exact=[item for item in evidence if item.kind=='exact' and item.cid not in TRAVELER_NAMES]
+        if not exact:return None
+        deadline=getattr(self.d.engine,'deadline',None)
+        now=time.monotonic()
+        # Reserve time for the normal commit-time HUD check and read OCR first.
+        if deadline is not None and deadline-now<.16:return None
+        budget=now+.04
+        hint=recent_onfield(user_file(PROFILE_NAME),deadline=budget)
+        best=max(exact,key=lambda item:item.score)
+        return best if hint==best.cid else None
+
+    def capture_live(self, executables, scope, *, force_ocr=False, on_hud_ready=None, render_assist=False):
         d = self.d
         d.initial_frames = []
         d.shadow_frames = []
@@ -413,7 +427,7 @@ class RealtimeRecognition:
                     if self.traveler_identity[0] or cached.cid not in TRAVELER_NAMES or self.confirms_traveler(hud, slot, cached.cid):
                         seen[slot] = (cached, 'cache', visual)
                         continue
-                recover=bool(attempt and scope=='party')
+                recover=bool(attempt)
                 evidence, details = read_slot(d.engine, name_crop(hud,slot,slot==active,recover=recover),
                                               self.index, retry=bool(attempt))
                 if active is None and not choose(evidence):
@@ -446,6 +460,8 @@ class RealtimeRecognition:
                 match = choose(combined, cross_frame=bool(old_evidence and evidence))
                 if match is not None:
                     seen[slot] = (match, 'ocr', visual)
+                elif render_assist and scope=='current' and attempt and visual and (assisted:=self.current_render_hint(evidence)):
+                    seen[slot] = (assisted, 'migoto', visual)
                 elif evidence:
                     weak[slot] = (combined, visual)
             accepted = seen
@@ -477,14 +493,29 @@ class RealtimeRecognition:
         evidence = self.traveler_portrait(hud, slot)
         return evidence is not None and evidence.cid == cid
 
-    def verify_live(self, report, executables):
+    def verify_live(self, report, executables, *, hud_evidence=None):
         if self.pending is None or self.pending[2] is not report:
             return {'ok': False, 'reason': '검증 참조 없음'}
         state, accepted, _ = self.pending
         self.discard_pending()
         scope = report['scope']
-        hud, meta = self._grab(executables, self.d.shadow_frames if self.retain_frames else None)
-        if self.state(hud, meta, scope) != state:
+        frames=self.d.shadow_frames if self.retain_frames else None
+        raw=[] if hud_evidence is not None else None
+        def grab():
+            if raw is None:return self._grab(executables,frames)
+            return self._grab(executables,frames,raw_frame=raw)
+        hud, meta = grab()
+        observed=self.state(hud,meta,scope)
+        deadline=self.d.engine.deadline
+        # One more capture for a single missing marker on an otherwise intact
+        # HUD. A confirmed switch, conflicting indicators or lost HUD still stop.
+        if (scope=='current' and observed is None and meta==state[0] and hud[1]
+                and len(hud[1])==state[1] and hud[4] is None and hud[5] is None
+                and (deadline is None or deadline-time.monotonic()>=.09)):
+            del hud
+            hud,meta=grab()
+            observed=self.state(hud,meta,scope)
+        if observed != state:
             return {'ok': False, 'reason': '변경 전 HUD 또는 대상 슬롯 변경'}
         active = hud[6]
         matches = {}
@@ -494,6 +525,15 @@ class RealtimeRecognition:
             visual = self.visuals(hud, slot)
             candidates = []
             for old_slot, (evidence, source, reference) in accepted.items():
+                if source=='migoto':
+                    if old_slot==slot and self.same_slot(reference,visual):
+                        found,_=read_slot(self.d.engine,name_crop(hud,slot,True,recover=True),self.index,retry=True)
+                        found=self.configured_evidence(found)
+                        if found and all(item.cid==evidence.cid for item in found):
+                            exact=[item for item in found if item.kind=='exact']
+                            if any(item.strong for item in exact) or self.current_render_hint(exact):
+                                candidates.append((evidence,source))
+                    continue
                 if old_slot == slot and source == 'ocr':
                     match = self.same_slot(reference, visual)
                 else:
@@ -551,6 +591,9 @@ class RealtimeRecognition:
                     self.cache[(evidence.cid, role)] = (evidence, visual[role])
         while len(self.cache) > 16:
             del self.cache[next(iter(self.cache))]
+        if raw and active in matches:hud_evidence(raw[0],meta,hud,self.d)
         return {'ok': True, 'mode': 'realtime', 'cache_hits': report['cache_hits'],
+                'migoto_assisted':any(source=='migoto' for _,source,_ in latest.values()),
+                'field_source':latest[active][1] if active in latest else None,
                 'party': list(matches.values()) if scope == 'party' else None,
                 'active_slot': active, 'on_field': matches.get(active)}

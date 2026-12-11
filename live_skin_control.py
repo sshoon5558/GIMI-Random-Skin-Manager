@@ -2,12 +2,14 @@
 import time
 from concurrent.futures import CancelledError
 from ocr_release_policy import check_deadline, RecognitionTimeout
-from transaction_manager import TransactionManager
+from transaction_manager import TransactionManager, read_scope as stored_skin_scope, transaction_lock
 from overlay_catalog import display_skin
 from overlay_model import current_skin
 from skin_manager import NoRandomCandidate
-from reload_input import RELOAD_SETTLE_SECONDS, ReloadDeliveryUncertain, ModifierBlocked
+from reload_input import (HOTKEY_RELOAD_SETTLE_SECONDS, RELOAD_SETTLE_SECONDS,
+                          PACKAGE_MODIFIERS, ReloadDeliveryUncertain, ModifierBlocked)
 from game_detector import game_identity
+from fast_switch import active_packs, is_pack_name, known_pack, pack_member_names, plan_switch, selected_variant
 
 
 def window_matches(meta):
@@ -42,7 +44,7 @@ def execute_live(detector,manager,executables,scope,send_reload,*,
                  check_window=window_matches,budget=None,event=None,reload_wait=None,
                  key_snapshot=None,observe_only=False,saved_party=None,foreground_meta=None,
                  timer=False,cancel_check=None,on_hud_ready=None,traveler_identity=None,
-                 saved_active=None):
+                 saved_active=None,send_switch=None,hud_evidence=None,allow_name_cache=False,package_only=False):
     catalog_apply=scope=='all' and timer and not observe_only
     if scope not in ('party','current') and not catalog_apply:raise ValueError('잘못된 인식 범위')
     stored_on_field=scope=='current' and bool(saved_active) and not observe_only
@@ -93,8 +95,10 @@ def execute_live(detector,manager,executables,scope,send_reload,*,
                 configure_traveler(*traveler_identity)
             if scope=='current' and saved_party is not None and not saved_party:
                 read_scope='party'
-            force_ocr=observe_only or (saved_party is not None and not saved_party)
+            force_ocr=(observe_only and not allow_name_cache) or (saved_party is not None and not saved_party)
             options={'on_hud_ready':on_hud_ready} if on_hud_ready is not None else {}
+            if read_scope=='current' and not (timer or observe_only):
+                options['render_assist']=True
             report,_=fast.capture_live(executables,read_scope,force_ocr=force_ocr,**options)
             if (reload_wait is not None and report.get('reason_code') and keys() and foreground_meta
                     and release_inputs(foreground_meta,'modifier_wait_hud')):
@@ -130,20 +134,48 @@ def execute_live(detector,manager,executables,scope,send_reload,*,
         skin_scope=getattr(manager,'scope',None)
         ranged=skin_scope is not None and skin_scope.restricted
         scope_plan=None
+        switches=[]
         if not observe_only:
+            packs=active_packs(manager) if send_switch is not None else {}
+            if len(ids)>1:
+                packs={cid:pack for cid,pack in packs.items() if pack.address is not None}
             for cid in ids:
                 if cid not in manager.db.data['characters']:
                     skipped[cid]='스킨 미등록'
                     continue
+                random_options={}
+                if cid in packs:
+                    quick=plan_switch(manager,cid,packs[cid])
+                    if quick is not None:
+                        switches.append(quick)
+                        continue
+                    if timer or package_only:
+                        skipped[cid]='패키지 안에 다른 스킨 없음'
+                        continue
+                    random_options['avoid']=selected_variant(manager,cid,packs[cid])
+                entry=manager.db.data['characters'][cid]
+                if entry.get('overlay_loaded_pack_digest')=='reload-required':
+                    skipped[cid]='패키지 변경 완료 · F10 대기'
+                    continue
+                if timer and (package_only or is_pack_name(entry.get('overlay_reloaded_skin'))):
+                    skipped[cid]='로드된 전환 가능 패키지 없음'
+                    continue
                 folders=None if ranged else manager.get_folders(cid)
                 try:
                     if ranged:
-                        name=manager.scoped_random(cid,allow_default=timer)
+                        saved=skin_scope.saved(cid)
+                        saved_pack=next((name for name in saved or () if is_pack_name(name)),None)
+                        if (skin_scope.mode=='current' and scope=='current'
+                                and cid not in skin_scope.members and saved_pack
+                                and known_pack(manager,cid,saved_pack) is not None):
+                            name=saved_pack
+                        else:
+                            name=manager.scoped_random(cid,allow_default=timer,**random_options)
                         ops=[]
                     elif timer:
                         ops,name=manager.plan_random(cid,folders=folders,allow_default=True)
                     else:
-                        ops,name=manager.plan_random(cid,folders=folders)
+                        ops,name=manager.plan_random(cid,folders=folders,**random_options)
                 except NoRandomCandidate:
                     skipped[cid]='다른 스킨 없음'
                     continue
@@ -152,7 +184,7 @@ def execute_live(detector,manager,executables,scope,send_reload,*,
                     if folders is not None:planned_folders[cid]=set(folders)
                     operations.extend(ops)
                     selected[cid]=name
-            if ranged:
+            if ranged and (not package_only or (not timer and selected)):
                 members=skin_scope.members
                 if skin_scope.mode=='current' and report.get('on_field'):
                     members=(report['on_field'],)
@@ -167,14 +199,38 @@ def execute_live(detector,manager,executables,scope,send_reload,*,
         check_deadline(deadline)
         inverse=[(source.parent/target,source.name) for source,target in operations]
         pending=getattr(fast,'pending',None)
-        can_wait=bool(operations and reload_wait is not None)
+        can_wait=bool((operations or switches) and reload_wait is not None)
+        requires_release=bool((operations and not package_only) or any(not request.modifiers for request in switches))
+
+        def switch_blockers():
+            held=keys()
+            return held if requires_release else [key for key in held if key not in PACKAGE_MODIFIERS]
 
         def rollback_folders():
             if scope_plan is not None:skin_scope.undo(scope_plan)
             else:TransactionManager.execute(inverse,root=manager.mods_path)
 
+        def send_packs():
+            phase('fast_switch')
+            sent={}
+            if event is not None:event['fast_switches']=sent
+            try:
+                for request in switches:
+                    if not check_window(meta):
+                        raise RuntimeError('게임 창 변경 · 남은 패키지 전환 보류')
+                    if request.modifiers and PACKAGE_MODIFIERS.intersection(keys()):
+                        send_switch(request.key,allow_modifiers=True)
+                    else:
+                        send_switch(request.key)
+                    manager.fast_switch_selected[(request.character,request.digest)]=request.skin
+                    sent[request.character]={'digest':request.digest,'skin':request.skin}
+            except (ModifierBlocked, ReloadDeliveryUncertain, RuntimeError) as exc:
+                if event is not None:event['outcome']='fast_switch_partial' if sent else 'fast_switch_uncertain'
+                return str(exc)
+            return None
+
         while True:
-            if can_wait and release_inputs(meta):
+            if can_wait and (requires_release or (switches and switch_blockers())) and release_inputs(meta):
                 if any(set(manager.get_folders(cid))!=folders for cid,folders in planned_folders.items()):
                     return failed('키 해제 대기 중 스킨 폴더가 바뀌었습니다. 다시 시도하세요.')
             if not stored_apply:phase('live_verification')
@@ -182,7 +238,10 @@ def execute_live(detector,manager,executables,scope,send_reload,*,
                 verification={'ok':True}
             else:
                 if pending is not None:fast.pending=pending
-                verification=fast.verify_live(report,executables)
+                if hud_evidence is None:
+                    verification=fast.verify_live(report,executables)
+                else:
+                    verification=fast.verify_live(report,executables,hud_evidence=hud_evidence)
             check_deadline(deadline)
             if verification.get('ok') is not True:
                 return failed(verification.get('reason','재검증 실패'))
@@ -202,9 +261,42 @@ def execute_live(detector,manager,executables,scope,send_reload,*,
                              meta=meta,selected=selected,before=before,skipped=skipped,
                              keep_party=saved_party is not None and read_scope=='current',
                              scope_changes=scope_plan.changed if scope_plan is not None else ())
+                if verification.get('field_source'):event['field_source']=verification['field_source']
+                if verification.get('migoto_assisted'):event['migoto_assisted']=True
             if observe_only:
                 if event is not None:event['outcome']='observed'
+                if read_scope=='current':return f'{active} 온필드 확인'
                 return f'현재 파티 {len(full_party)}명 갱신'
+            if switches:
+                phase('fast_switch')
+                with transaction_lock(manager.mods_path):
+                    ready=active_packs(manager)
+                    if (any((pack:=ready.get(request.character)) is None or pack.digest!=request.digest
+                            or pack.modifiers!=request.modifiers
+                            or request.skin not in pack_member_names(manager,request.character,pack) for request in switches)
+                            or (skin_scope is not None and stored_skin_scope(manager.mods_path)!=skin_scope.state)):
+                        return failed('빠른 전환 묶음이 바뀌었습니다. 다시 시도하세요.')
+                    if not check_window(meta):return failed('게임 창 변경 · 적용 보류')
+                    held=switch_blockers()
+                    if held:
+                        if can_wait:continue
+                        raise ModifierBlocked(held,key='패키지 전환')
+                    if not operations or package_only:
+                        error=send_packs()
+                        if error:return failed(error)
+                        if not operations and (not package_only or scope_plan is None or not scope_plan.pending):
+                            if event is not None:event['outcome']='fast_switch_sent'
+                            detail=' / '.join(f'{request.character} · {request.skin}' for request in switches)
+                            return detail+' · 빠른 전환 키 전송'
+            if package_only and (operations or (scope_plan is not None and scope_plan.pending)):
+                if not check_window(meta):return failed('게임 창 변경 · 적용 보류')
+                phase('folder_transaction')
+                if scope_plan is not None:skin_scope.execute(scope_plan)
+                else:TransactionManager.execute(operations,root=manager.mods_path)
+                if event is not None:
+                    event.update(committed=True,outcome='selection_pending' if operations else 'selection_saved')
+                prefix=f'패키지 {len(switches)}명 전환 · ' if switches else ''
+                return prefix+f'스킨 {len(selected)}명 '+('F10 적용 대기' if operations else '선택 저장')
             if not operations:
                 if scope_plan is not None and scope_plan.pending:
                     skin_scope.execute(scope_plan)
@@ -222,10 +314,20 @@ def execute_live(detector,manager,executables,scope,send_reload,*,
             phase('folder_transaction')
             if scope_plan is not None:skin_scope.execute(scope_plan)
             else:TransactionManager.execute(operations,root=manager.mods_path)
-            time.sleep(RELOAD_SETTLE_SECONDS)
+            # Live hotkeys start with the game focused and the rename already committed.
+            time.sleep(RELOAD_SETTLE_SECONDS if timer else HOTKEY_RELOAD_SETTLE_SECONDS)
             if not check_window(meta):
                 rollback_folders()
                 return failed('게임 창 변경 · 폴더 복구 완료')
+            if switches:
+                # These packages use persistent variables. F10 saves and restores the selections.
+                error=send_packs()
+                if error:
+                    rollback_folders()
+                    return failed(error+' · 일반 스킨 변경 복구')
+                if not check_window(meta):
+                    rollback_folders()
+                    return failed('게임 창 변경 · 일반 스킨 변경 복구')
             phase('reload')
             try:
                 held=keys()
@@ -238,7 +340,7 @@ def execute_live(detector,manager,executables,scope,send_reload,*,
             except Exception as exc:
                 rollback_folders()
                 if isinstance(exc,ModifierBlocked):
-                    if can_wait:continue
+                    if can_wait and not switches:continue
                     return failed(str(exc)+" / 폴더 복구 완료")
                 raise
             if event is not None:event.update(committed=True,reload_sent=True,outcome='reload_sent')

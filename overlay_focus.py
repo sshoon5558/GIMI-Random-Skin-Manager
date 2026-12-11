@@ -142,6 +142,23 @@ def focus_game(meta, executables, *, allow_activate=True):
             raise RuntimeError('게임 창으로 전환할 수 없습니다.') from exc
 
 
+def return_focus_from_game(window, game_hwnd):
+    """Restore the popup after one intentional key send to the game."""
+    if not window.winfo_viewable():
+        return
+    import win32gui as gui
+    from pywintypes import error as WindowsError
+    if gui.GetForegroundWindow()!=game_hwnd:
+        return
+    child=window.winfo_id()
+    hwnd=gui.GetParent(child) or child
+    try:
+        gui.SetForegroundWindow(hwnd)
+        window.focus_set()
+    except WindowsError:
+        pass
+
+
 def reload_game(meta, executables, *, send=send_f10, sleep=time.sleep, allow_activate=True):
     focus_game(meta, executables, allow_activate=allow_activate)
     sleep(RELOAD_SETTLE_SECONDS)

@@ -1,13 +1,14 @@
-Random Skin Manager v4.23 Fast Apply RC12.30 — Windows x64 배포용 소스
+Random Skin Manager v4.23 Fast Apply RC12.44-Field-Test13 — Windows x64 배포용 소스
 
 1. Windows x64에서 Python 3.10 이상과 Tk가 설치된 환경을 준비합니다.
 2. ZIP을 C:\RSMBuild 같은 짧은 경로에 풉니다. 호환되는 RapidOCR·ONNX Runtime 환경을
    준비합니다. 기존 Python 3.10 환경에서는 3.10과 호환되는 패키지 버전을 사용합니다.
    필요한 패키지 이름은 requirements_ocr_release.txt에 있습니다. 빌드는
    설치된 환경과 OCR 모델을 사용하며 빌드 스크립트에서 패키지를 설치하지 않습니다.
+   기존 빌드 환경에는 `python -m pip install "watchdog>=4,<7"`로 Mods 감시 모듈을 추가합니다.
 3. build_windows.cmd를 실행합니다. 빌드에 필요한 모델을 확인하고 해시와 함께 포함합니다.
    오류 상세는 빌드 콘솔에 표시됩니다.
-4. 결과는 dist\Random Skin Manager v4.23 Fast Apply RC12.30 Windows x64.zip에 저장됩니다.
+4. 결과는 dist\Random Skin Manager v4.23 Fast Apply RC12.44-Field-Test13 Windows x64.zip에 저장됩니다.
    ZIP을 풀 때 EXE와 _internal 폴더를 함께 보관합니다.
    EXE 파일의 속성 → 자세히 → 저작권에 © 2026 abbb4 (MIT License)이 표시됩니다.
 5. 실제 게시 전 깨끗한 Windows에서 실행과 적용을 확인하고 패키지 및 모델의 재배포 조건을

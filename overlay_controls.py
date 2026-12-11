@@ -8,6 +8,7 @@ from functools import lru_cache
 from skin_database import DISABLED, original_name, is_disabled, skin_parent
 from overlay_model import current_skin
 from transaction_manager import TransactionManager
+from fast_switch import PACK_NAME, is_pack_name, known_pack, pack_names
 
 CHO='ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ'
 JUNG='ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ'
@@ -182,11 +183,12 @@ def exclude_skin(manager,model,cid,skin):
     commit(manager,model,selected,ops,{cid:before},update)
     return adding,active and adding,replacement
 
-def global_change(manager,model,mode):
+def global_change(manager,model,mode,*,ids=None):
     db=manager.db;selected={};before={};ops=[];stars={};skipped=0
     scope=getattr(manager,'scope',None)
     restricted=scope is not None and scope.restricted
     for cid,info in db.data['characters'].items():
+        if ids is not None and cid not in ids:continue
         saved=scope.saved(cid) if restricted else None
         folders=manager.get_folders(cid) if saved is None else None
         enabled=saved if saved is not None else [original_name(p) for p in folders if not is_disabled(p)]
@@ -199,6 +201,7 @@ def global_change(manager,model,mode):
             skin=info.get('preferred_skin')
             if skin not in allowed:skipped+=1;continue
         elif mode=='random':
+            allowed=[name for name in allowed if name!=PACK_NAME]
             if not allowed:skipped+=1;continue
             skin=random.choice([n for n in allowed if n!=current] or allowed)
         elif mode=='default':skin=None
@@ -235,6 +238,7 @@ def party_change(manager, model, ids, action, skin=None):
             target=debug.pop(cid);target=target if target in allowed else None
         elif action in ('next','back','random','previous'):
             pool=excluded if cid in debug else allowed
+            if action=='random':pool=[name for name in pool if name!=PACK_NAME]
             if not pool:skipped+=1;continue
             if action=='random':target=random.choice([n for n in pool if n!=old] or pool)
             elif action=='previous':
@@ -261,3 +265,58 @@ def party_change(manager, model, ids, action, skin=None):
                 else:info.pop('overlay_debug_restore',None)
         commit(manager,model,selected,ops,before,persist_debug);model.debug_skins=debug
     return selected,skipped
+
+
+def party_pack_change(manager,model,ids,*,enable_only=False):
+    """Enable all usable party packages, or restore all when already enabled."""
+    entries=manager.db.data['characters']
+    candidates={}
+    issues=[]
+    restricted=manager.scope.restricted
+    for cid in dict.fromkeys(ids):
+        info=entries.get(cid)
+        names=[name for name in pack_names(info or {}) if name not in info['excluded_skins']]
+        if not names or cid in model.debug_skins:continue
+        try:
+            folders=None if restricted else manager.get_folders(cid)
+            old=current_skin(manager,cid,folders=folders)
+            if old in names and (not enable_only or known_pack(manager,cid,old) is not None):
+                target=old
+            else:
+                for name in names:
+                    if known_pack(manager,cid,name) is not None:
+                        target=name
+                        break
+                else:
+                    known_pack(manager,cid,names[0],strict=True)
+                    continue
+            candidates[cid]=old,target,folders
+        except (OSError,ValueError,RuntimeError) as exc:
+            issues.append(f'{cid} · {exc}')
+    enable=enable_only or any(old!=target for old,target,_ in candidates.values())
+    selected={};before={};ops=[]
+    for cid,(old,target,folders) in candidates.items():
+        info=entries[cid]
+        if not enable:
+            previous=info.get('overlay_pack_previous')
+            target=previous if previous in info['known_skins'] and previous not in info['excluded_skins'] else None
+        if old==target:
+            if enable_only:
+                enabled=manager.scope.saved(cid) if restricted else tuple(
+                    original_name(folder) for folder in folders if not is_disabled(folder))
+                pack=known_pack(manager,cid,target)
+                if manager.scope.applies(cid) and pack and (info.get('overlay_reloaded_skin')!=target
+                        or info.get('overlay_loaded_pack_digest',pack.digest)!=pack.digest):
+                    model.pending.add(cid)
+                if enabled in (None,(target,)):continue
+            else:continue
+        before[cid]=old
+        selected[cid]=target
+        if not restricted:ops.extend(plan(manager,cid,target,folders))
+    if selected:
+        def remember():
+            if enable:
+                for cid,old in before.items():
+                    if not is_pack_name(old):entries[cid]['overlay_pack_previous']=old
+        commit(manager,model,selected,ops,before,remember)
+    return selected,enable,issues

@@ -8,3 +8,4 @@ pywin32
 psutil
 rapidfuzz
 PyInstaller
+watchdog>=4,<7

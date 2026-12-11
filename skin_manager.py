@@ -5,6 +5,7 @@ from safe_fs import checked_path, is_link, is_plain_directory
 from skin_database import DISABLED, original_name, is_disabled, skin_parent
 from skin_scope import SkinScope, enabled_skins
 from transaction_manager import TransactionManager
+from fast_switch import is_pack_name
 
 
 class NoRandomCandidate(RuntimeError):
@@ -17,6 +18,8 @@ class SkinManager:
         self.db = database
         self.mods_path = database.mods_path
         self.scope = SkinScope(self)
+        self.fast_switch_selected = {}
+        self.fast_switch_packs = {}
 
     def get_folders(self, character):
         info = self.db.data["characters"][character]
@@ -55,7 +58,7 @@ class SkinManager:
                  if not is_link(path) and path.is_dir()]
         return matches[0] if len(matches)==1 else None
 
-    def plan_random(self, character, *, folders=None, allow_default=False):
+    def plan_random(self, character, *, folders=None, allow_default=False, avoid=None):
         info = self.db.data["characters"][character]
 
         if folders is None:
@@ -80,10 +83,11 @@ class SkinManager:
             )
 
         current = {original_name(folder) for folder in enabled}
-        candidates = [folder for folder in eligible if original_name(folder) not in current]
+        candidates = [folder for folder in eligible if original_name(folder) not in current
+                      and original_name(folder)!=avoid and not is_pack_name(original_name(folder))]
         if not candidates and len(enabled) > 1:
             # The timer can still change a multi-enabled set by keeping one skin.
-            candidates = enabled
+            candidates = [folder for folder in enabled if not is_pack_name(original_name(folder))]
 
         if not candidates:
             if allow_default and enabled and all(is_disabled(folder) or folder in eligible for folder in folders):
@@ -120,7 +124,7 @@ class SkinManager:
             if not is_disabled(folder)
         ]
 
-    def scoped_random(self, character, *, allow_default=False):
+    def scoped_random(self, character, *, allow_default=False, avoid=None):
         info = self.db.data['characters'][character]
         enabled = self.scope.saved(character)
         if enabled is None:
@@ -129,9 +133,9 @@ class SkinManager:
         current = set(enabled).intersection(eligible)
         if len(current) > 1 and not allow_default:
             raise RuntimeError(f'{character}: 활성화된 비제외 스킨이 {len(current)}개입니다.')
-        candidates = [name for name in eligible if name not in current]
+        candidates = [name for name in eligible if name not in current and name!=avoid and not is_pack_name(name)]
         if not candidates and len(current) > 1:
-            candidates = [name for name in eligible if name in current]
+            candidates = [name for name in eligible if name in current and not is_pack_name(name)]
         if candidates:
             return random.choice(candidates)
         if allow_default and current and set(enabled) == current:

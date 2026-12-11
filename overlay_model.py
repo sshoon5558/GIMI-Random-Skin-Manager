@@ -8,6 +8,7 @@ from skin_database import DISABLED, original_name, is_disabled
 from transaction_manager import TransactionManager
 from safe_fs import atomic_json
 from preview_files import find_preview
+from fast_switch import is_pack_name, known_pack
 
 class OverlayModel:
     def __init__(self):
@@ -79,7 +80,7 @@ def current_skin(manager,cid,*,folders=None,physical=False):
     return enabled[0] if enabled else None
 
 
-def read_reloaded_skins(manager):
+def read_reloaded_skins(manager,*,pack_digests=None):
     """Read enabled folders after F10, independently of saved selections."""
     scope=getattr(manager,'scope',None)
     applied={}
@@ -89,6 +90,9 @@ def read_reloaded_skins(manager):
             continue
         try:
             applied[cid]=current_skin(manager,cid,physical=True)
+            if pack_digests is not None and is_pack_name(applied[cid]):
+                pack=known_pack(manager,cid,applied[cid],active=True)
+                pack_digests[cid]=pack.digest if pack is not None else None
         except (OSError,ValueError,RuntimeError):
             # A folder read failure cannot establish a new applied value.
             continue
@@ -103,7 +107,7 @@ def choose_skin(manager,model,cid,action,skin=None):
     before=current_skin(manager,cid,folders=folders)
     names=[n for n in info['known_skins'] if n not in info['excluded_skins']]
     if action=='random':
-        pool=[n for n in names if n!=before]
+        pool=[n for n in names if n!=before and not is_pack_name(n)]
         if not pool: raise ValueError('랜덤 후보 없음')
         skin=random.choice(pool)
     elif action=='preferred':
@@ -119,22 +123,26 @@ def choose_skin(manager,model,cid,action,skin=None):
         else: skin=names[(names.index(before)+(1 if action=='next' else -1))%len(names)]
     elif action!='select': raise ValueError('알 수 없는 작업')
     if skin is not None and skin not in names: raise ValueError('제외 또는 삭제된 스킨')
+    package=is_pack_name(skin)
+    if package:known_pack(manager,cid,skin,strict=True)
     if restricted:
-        plan=scope.prepare(choices={cid:skin},preserve_excluded=True)
+        plan=scope.prepare(choices={cid:skin},preserve_excluded=not package)
         scope.execute(plan)
         model.record((cid,before),(cid,skin),pending=bool(plan.changed))
         model.pending.update(plan.changed)
+        if package and not is_pack_name(before):info['overlay_pack_previous']=before
         return skin
     # Preserve excluded folders except explicit default, as in the existing manager.
     ops=[]
     for p in folders:
         n=original_name(p)
-        if n in info['excluded_skins'] and skin is not None: continue
+        if n in info['excluded_skins'] and skin is not None and not package:continue
         target=n if n==skin else DISABLED+n
         if p.name!=target: ops.append((p,target))
     TransactionManager.execute(ops,root=manager.mods_path)
     model.record((cid,before),(cid,skin))
     if ops:model.pending.add(cid)
+    if package and not is_pack_name(before):info['overlay_pack_previous']=before
     return skin
 
 
@@ -180,6 +188,10 @@ class PreviewStore:
             k=json.dumps([cid,old,kind],ensure_ascii=False)
             if k in updated:updated[json.dumps([cid,new,kind],ensure_ascii=False)]=updated.pop(k)
         self.replace(updated)
+    def forget(self,cid,skin):
+        updated=dict(self.data)
+        for kind in ('tall','square'):updated.pop(json.dumps([cid,skin,kind],ensure_ascii=False),None)
+        if updated!=self.data:self.replace(updated)
 
 
 def preview_file(manager, cid, skin):

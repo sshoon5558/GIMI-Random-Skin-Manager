@@ -1,10 +1,11 @@
 """Compact always-on-top Tk skin browser. UI actions never call OCR."""
 import ctypes
 import math
+import os
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 from overlay_controls import ranked_names
 from overlay_scroll import AutoScroll, wheel_view, sync_region
 from skin_database import original_name
@@ -12,12 +13,15 @@ from skin_scope import SCOPE_LABELS
 from overlay_focus import (foreground_game, game_window, game_pointer_blocked, paint_overlay, popup_has_focus,
                            remember_popup_focus, restore_popup_focus, set_pointer_passthrough)
 from overlay_ime import composed_query, composition_text
-from overlay_catalog import ko_name, footer_character_name, metadata, skin_title, sort_characters, touch, rename_skin, carousel_skins, drag_target, window_geometry, reloaded_skin, party_arc_geometry, party_arc_extent, party_arc_pose, party_arc_steps, portrait_asset, portrait_index, TRAVELER_NAMES
-from app_paths import DEFAULT_CONFIG, TIMER_SCOPES, user_file
+from overlay_catalog import ko_name, footer_character_name, metadata, skin_title, sort_characters, touch, collection_skin_order, carousel_skins, drag_target, window_geometry, reloaded_skin, party_arc_geometry, party_arc_extent, party_arc_pose, party_arc_steps, portrait_asset, portrait_index, TRAVELER_NAMES
+from app_paths import (DEFAULT_CONFIG, RESOURCE_ROOT, TIMER_SCOPES, HUD_CHANGE_DELAY_MIN_MS,
+                       HUD_CHANGE_DELAY_MAX_MS, HUD_CHANGE_DELAY_STEP_MS, hud_change_delay_ms,
+                       parse_hud_change_delay, timer_minimum, user_file)
+from fast_switch import PACK_PREVIEW_FILE, is_pack_name, known_pack, pack_member_names, pack_names, selected_variant
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk
-from PIL import Image, ImageOps, ImageTk, ImageDraw, ImageColor
+from PIL import Image, ImageChops, ImageOps, ImageTk, ImageDraw, ImageColor
 from overlay_model import PreviewStore, current_skin, crop_box
 from preview_files import find_preview, preview_stamp
 from traveler_identity import TRAVELER_LABELS
@@ -135,6 +139,7 @@ class Overlay:
         self.stage=0;self.theme=getattr(app,'config',{}).get('overlay_theme','dark');self.theme=self.theme if self.theme in THEMES else 'dark';self.store=PreviewStore(user_file('overlay_previews.json'));self.clicks=Clicks(self.root);self.action_clicks=ActionClicks()
         self.search=tk.StringVar();self.message=tk.StringVar(value='F9 온필드 · F11 파티')
         self.cache=PreviewCache();self.icon_sources={};self.arc_release=None;self.pending_icon_skin=None;self.party_decoder=None;self.preview_paths=OrderedDict();self.skin_snapshot={};self.draw_epoch=0;self.layout_signature=None;self.scroll_key=None;self.scroll_value=0.;self.grid_canvas=None;self.portraits={};self.portrait_index=None;self.editor=None;self.drag=None
+        self.party_pack_previews={}
         self.icon_entry_sources=OrderedDict()
         self.icon_entry_jobs={}
         self.icon_entry_poll=None
@@ -146,6 +151,7 @@ class Overlay:
         self.wheel_job=None;self.wheel_request=None
         self.list_skin_motion=None;self.applied_preview=None
         self.fade_deadline=None
+        self.hotkey_hidden=self.hotkey_closing=False
         self.wheel_visible_since=None
         self.party_focus_request=None
         self.body_host=None;self.layout_preparing=False
@@ -213,8 +219,10 @@ class Overlay:
         return tk.Button(parent,text=text,command=fn,**defaults)
     def effective_alpha(self):
         return self.alpha
-    def status(self,msg):
+    def status(self,msg,*,open_status=True):
         self.message.set(msg)
+        if self.hotkey_hidden or (not open_status and (self.stage<0 or self.body_hidden)):
+            return
         if self.capture_hidden:
             self.toast_pending=msg
             return
@@ -240,6 +248,9 @@ class Overlay:
                 except Exception:pass
         if w is self.win and self.pointer_blocked:set_pointer_passthrough(w,True)
         if w is self.win:self.mark_window_open()
+    def field_notice(self,message):
+        self.message.set(message)
+        if self.stage>=1 and not self.body_hidden:self.show_toast(message)
     def dismiss_toast(self):
         if self.toast_layout_job is not None:self.root.after_cancel(self.toast_layout_job);self.toast_layout_job=None
         if self.toast_job is not None:
@@ -259,7 +270,7 @@ class Overlay:
             x=max(l,min(r-tw,edge-tw));y=top+height+self.px(7)
         self.place_window(w,tw,th,x,max(t,min(b-th,y)))
     def show_toast(self,msg):
-        if self.capture_hidden or self.stage<1:return
+        if self.capture_hidden or self.hotkey_hidden or self.stage<1:return
         if self.toast_job is not None:self.root.after_cancel(self.toast_job);self.toast_job=None
         w=self.toast
         if w is None or not w.winfo_exists():
@@ -508,7 +519,7 @@ class Overlay:
 
     def hold_on_hover(self,*,pointer_ready=None):
         return (self.display_mode in ('fade','hide') and self.stage in (1,2)
-                and not self.capture_hidden
+                and not self.capture_hidden and not self.hotkey_closing
                 and (self.sync_pointer() if pointer_ready is None else pointer_ready)
                 and self.pointer_inside())
     def hover_tick(self):
@@ -532,13 +543,13 @@ class Overlay:
         self.live_alpha_held=held
         opacity=self.effective_alpha()
         if self.body_hidden:
-            opacity=min(.45,self.alpha) if self.display_mode=='hide' else 0.
+            opacity=min(.45,self.alpha) if self.display_mode=='hide' and not self.hotkey_closing else 0.
         self.set_alpha(opacity)
     def activity(self):
-        if self.capture_hidden or self.stage<0:return
+        if self.capture_hidden or self.hotkey_closing or self.stage<0:return
         self.wake_body();self.set_alpha(self.effective_alpha());self.arm_fade()
     def pointer_activity(self,event):
-        if self.capture_hidden or self.stage<0 or not self.sync_pointer():return
+        if self.capture_hidden or self.hotkey_closing or self.stage<0 or not self.sync_pointer():return
         try:
             top=event.widget.winfo_toplevel()
             if top in (self.win,self.popup,self.editor) or str(event.widget).startswith(str(self.win)+'.'):
@@ -563,6 +574,8 @@ class Overlay:
 
     def focus_for_mouse(self):
         if self.capture_hidden:return
+        if self.hotkey_closing:self.reopen()
+        self.hotkey_hidden=False
         if self.stage==0 or (self.stage<0 and self.last_visible_stage==0):
             try:
                 from win32gui import GetForegroundWindow
@@ -616,7 +629,9 @@ class Overlay:
                 and (self.fade_deadline is None or time.monotonic()<self.fade_deadline))
 
     def routed_wheel_ready(self,received_at=None):
-        if not self.wheel_window_ready(self.stage,received_at) or not self.app.overlay_allowed():return False
+        if not self.wheel_window_ready(self.stage,received_at):return False
+        pack_turning=self.stage==1 and getattr(self.app,'party_pack_wheel_cid',None)==self.model.selected
+        if not pack_turning and not self.app.overlay_allowed():return False
         if self.stage==1:return self.all_menu is None and self.model.selected in self.party_cards
         return not self.icon_drag and self.model.selected in self.filtered
 
@@ -658,7 +673,8 @@ class Overlay:
             if game is None or game['hwnd']!=source:return
         cid=self.model.selected
         if self.stage==1:
-            changed=self.action(cid,'back' if delta>0 else 'next')
+            steps=(-1 if delta>0 else 1)*max(1,abs(delta)//120)
+            changed=self.step_party_skin(cid,steps)
         elif background:
             steps=(-1 if delta>0 else 1)*max(1,abs(delta)//120)
             if self.icon_mode or self.party_view_return is not None:
@@ -693,33 +709,36 @@ class Overlay:
         if not enabled:self.stop_window_motion(finish=True)
 
     def arm_fade(self):
+        if self.hotkey_closing:return
         self.cancel_fade()
         if self.stage>=0 and not self.capture_hidden and not self.body_hidden and not self.modal and self.display_mode!='pin' and not self.hold_on_hover():
             self.fade_deadline=time.monotonic()+self.fade_seconds
             self.fade_job=self.win.after(self.fade_seconds*1000,self.fade)
-    def fade(self,begun=None):
+    def fade(self,begun=None,*,forced=False):
         self.fade_job=None
-        if self.stage<0 or self.capture_hidden or self.display_mode=='pin' or self.modal:
+        if self.stage<0 or self.capture_hidden or (not forced and (self.display_mode=='pin' or self.modal)):
             self.fade_deadline=None
             return
-        if self.hold_on_hover():
+        if not forced and self.hold_on_hover():
             self.fade_deadline=None
             self.hover_held=True
             self.wake_body()
             self.set_alpha(self.effective_alpha())
             return
+        duration=.24 if forced else FADE_DURATION
+        compact_only=self.display_mode=='hide' and not forced
         if begun is None:
             begun=time.monotonic()
-            if self.stage in (1,2) and not self.body_hidden:
+            if (forced or self.stage in (1,2)) and not self.body_hidden:
                 self.body_hidden=True
                 self.wheel_visible_since=None
                 self.party_focus_request=None
                 self.cancel_collection_wheel()
                 self.close_all_menu()
-                self.collapse_body(duration=FADE_DURATION,begun=begun)
-        progress=min(1.,(time.monotonic()-begun)/FADE_DURATION)
+                self.collapse_body(duration=duration,begun=begun)
+        progress=min(1.,(time.monotonic()-begun)/duration)
         if progress>=1:
-            if self.display_mode=='hide':
+            if compact_only:
                 self.close_all_menu();self.aux_hidden=[]
                 for w in (self.popup,self.editor):
                     if w and w.winfo_exists() and w.state()!='withdrawn':w.withdraw();self.aux_hidden.append(w)
@@ -728,14 +747,14 @@ class Overlay:
                 self.set_alpha(min(.45,self.alpha))
             else:
                 self.set_alpha(0.)
-                self.hide(keep_toast=True)
+                self.hide(keep_toast=not forced)
             return
-        target=min(.45,self.alpha) if self.display_mode=='hide' else 0.
+        target=min(.45,self.alpha) if compact_only else 0.
         if self.stage_surface is None:
             self.set_alpha(target+(self.effective_alpha()-target)*(1-progress))
         for w in (self.popup,self.editor):
             if w and w.winfo_exists():w.attributes('-alpha',max(.02,self.alpha*(1-progress)))
-        self.fade_job=self.win.after(self.motion_delay(),lambda:self.fade(begun))
+        self.fade_job=self.win.after(self.motion_delay(),lambda:self.fade(begun,forced=forced))
     def wake_body(self):
         if self.body_hidden:
             self.body_hidden=False
@@ -792,6 +811,7 @@ class Overlay:
             if w and w.winfo_exists():w.destroy()
         self.popup=None;self.editor=None;self.aux_hidden=[]
     def hide(self,keep_toast=False):
+        self.hotkey_closing=False
         self.cancel_card_click()
         self.icon_entry_action=None
         if self.stage>=0:self.last_visible_stage=self.stage
@@ -805,8 +825,23 @@ class Overlay:
         if not keep_toast:self.dismiss_toast()
         self.win.withdraw();self.set_alpha(self.alpha)
 
+    def close_from_hotkey(self):
+        self.hotkey_hidden=True
+        self.transition_focus=None
+        self.cancel_fade()
+        self.dismiss_toast()
+        if not self.window_animation:
+            self.hide()
+            return
+        self.hotkey_closing=True
+        self.fade(forced=True)
+
     def reopen(self):
         if self.capture_hidden:return
+        if self.hotkey_closing:
+            self.cancel_fade()
+            self.hotkey_closing=False
+        self.hotkey_hidden=False
         if self.stage<0:
             self.stage=self.last_visible_stage
             fading=self.display_mode=='fade' and self.window_animation and self.stage in (1,2)
@@ -841,6 +876,7 @@ class Overlay:
             x,y=left+self.anchor[0],top+self.anchor[1]
         return max(left,min(right-w,x)),max(top,min(bottom-h,y))
     def hide_capture(self,meta=None,roi=(0.,0.,1.,1.),*,quiet=False):
+        if self.hotkey_closing:self.hide()
         self.close_all_menu()
         self.clicks.cancel()
         self.action_clicks.cancel()
@@ -877,6 +913,7 @@ class Overlay:
         self.capture_hidden=False
         msg=self.toast_pending
         self.toast_pending=None
+        if self.hotkey_hidden:return
         if quiet:
             if self.stage<0:return
             # Time spent reading the HUD still counts towards the original fade.
@@ -1041,7 +1078,7 @@ class Overlay:
         self.scale=window_geometry(rect,self.stage,len(self.model.party))[4]
         return changed
     def geometry_tick(self):
-        if not self.app.busy and not self.popup and not (self.editor and self.editor.winfo_exists()):
+        if not self.app.busy and not self.hotkey_closing and not self.popup and not (self.editor and self.editor.winfo_exists()):
             if self.update_geometry() and self.stage>=0:
                 if self.body_hidden:
                     w,h,x,y,_=window_geometry(self.rect,self.stage,len(self.model.party));self.hidden_bar_width=w;self.hidden_bar_x,self.hidden_bar_y=self.position(w,h,x,y)
@@ -1327,9 +1364,10 @@ class Overlay:
         return True
 
     def prepare_visible_previews(self):
-        if self.stage==2 and self.icon_canvas is not None and self.party_view_return is None:
-            self.cancel_icon_previews(self.icon_canvas)
-            self.load_icon_previews(self.icon_canvas,prepare=True)
+        canvas=self.icon_canvas
+        if self.stage==2 and canvas is not None and not canvas.party_view:
+            self.cancel_icon_previews(canvas)
+            self.load_icon_previews(canvas,prepare=True)
             self.root.update_idletasks()
 
     def prepare_live_stage(self,deadline):
@@ -1626,7 +1664,7 @@ class Overlay:
 
         opacity=self.effective_alpha()
         if visibility and self.body_hidden:
-            opacity=min(.45,self.alpha) if self.display_mode=='hide' else 0.
+            opacity=min(.45,self.alpha) if self.display_mode=='hide' and not self.hotkey_closing else 0.
         if not animate or target==start:
             width,height,x,y=target
             sw,sh,sx,sy=start
@@ -1716,6 +1754,7 @@ class Overlay:
         self.action_clicks.cancel()
         self.draw_epoch+=1
         self.debug_buttons={}
+        self.pack_buttons={}
         self.layout_signature=None
         self.party_cards={}
         self.list_items={}
@@ -1885,13 +1924,13 @@ class Overlay:
             self.all_button.bind('<Enter>',lambda event:self.open_all_menu())
             self.party_form_button=self.button(controls,'파티 편성',self.open_party_composition,**compact)
             self.party_form_button.bind('<Enter>',lambda event:self.open_party_composition())
-            apply=self.button(controls,'적용 · F10',self.app.overlay_reload,**compact)
+            apply=self.button(controls,'적용 · F10',lambda:self.app.overlay_reload(explicit=True),**compact)
             for column,button in enumerate((self.all_button,self.party_form_button,apply)):
                 controls.grid_columnconfigure(column,weight=1,uniform='party_actions',minsize=self.px(63))
                 button.grid(row=0,column=column,sticky='nsew',padx=self.px(2))
         else:
             footer.pack(side='bottom',fill='x',ipady=self.px(2))
-            self.button(footer,'적용 · F10',self.app.overlay_reload,padx=6).pack(side='right',padx=self.px(6))
+            self.button(footer,'적용 · F10',lambda:self.app.overlay_reload(explicit=True),padx=6).pack(side='right',padx=self.px(6))
             self.party_view_button=self.button(footer,'📖',self.toggle_party_view,padx=5,pady=self.px(2),
                 **self.party_view_colors(page.party_view))
             self.party_view_button.pack(side='right',padx=self.px(2))
@@ -1921,6 +1960,49 @@ class Overlay:
         else:self.render(animate=animate_rebuild);return
         self.footer_text.configure(text=self.party_footer_status())
         self.schedule_fit()
+
+    def refresh_catalog(self):
+        self.cache.clear()
+        self.clear_icon_entry_sources()
+        self.preview_paths.clear()
+        self.skin_snapshot.clear()
+        self.party_pack_previews.clear()
+        self.icon_sources.clear()
+        self.grid_key=None
+        for card,_,_,thumb,*_ in self.party_cards.values():
+            card.signature=None
+            thumb.signature=None
+        if self.stage==2 and not self.body_hidden and self.layout_signature==(self.stage,self.theme,self.scale):
+            self.fill_list()
+        else:
+            self.refresh_content()
+
+    def refresh_field_selection(self):
+        if self.hidden_stage is not None:
+            image,geometry,_=self.hidden_stage
+            self.hidden_stage=(image,geometry,False)
+        if self.body_hidden or self.stage not in (1,2):return
+        if self.stage==1:
+            if (set(self.party_cards)!=set(self.model.party) or
+                    any(not getattr(items[0],'signature',None) for items in self.party_cards.values())):
+                self.refresh_content(invalidate=False)
+                return
+            for cid,(card,portrait,name,thumb,*_,row) in self.party_cards.items():
+                active,selected=cid==self.model.active,cid==self.model.selected
+                signature=card.signature
+                if signature[:2]==(active,selected):continue
+                card.signature=(active,selected,*signature[2:])
+                tint=self.party_card_tint(active)
+                self.paint_party_selection(card,portrait,name,thumb,row,cid,active,selected,tint)
+                target=float(selected)
+                if target!=card.emphasis_target:
+                    card.emphasis_from=card.emphasis
+                    card.emphasis_started=time.monotonic()
+                    card.emphasis_target=target
+                    if self.party_emphasis_job is None:
+                        self.party_emphasis_job=self.root.after(self.motion_delay(),self.animate_party_emphasis)
+        footer=getattr(self,'footer_text',None)
+        if footer is not None and footer.winfo_exists():footer.configure(text=self.party_footer_status())
 
     def party_footer_status(self):
         db = getattr(self.app.manager, 'db', None)
@@ -1974,8 +2056,8 @@ class Overlay:
                 ('F11','현재 파티 캐릭터들의 스킨을 랜덤 변경합니다'),
                 ('F10','게임에서 준비된 스킨을 리로드합니다.'),
                 ('Alt + R','준비된 스킨을 F10과 같은 방식으로 리로드합니다.'),
-                ('Alt + `','Status에서는 Party를 연 뒤 포커스를 줍니다. 캐릭터 전환 상태로 바꿉니다.'),
-                ('Alt + Q / E','숨겨졌거나 닫힌 창을 엽니다. 캐릭터 전환 상태에서는 누르고 있는 동안 이전·다음 항목으로 계속 이동합니다.'),
+                ('Alt + `','팝업을 열고 포커스를 줍니다. 열린 팝업을 닫을 때는 게임에 포커스를 돌려줍니다.'),
+                ('Alt + Q / E','팝업이 닫혀 있으면 온필드 패키지의 스킨을 앞뒤로 바꿉니다. Status에서는 창을 전환합니다.'),
                 ('`','창 전환과 캐릭터 전환 상태를 바꿉니다. 팝업이 닫혀 있으면 다시 엽니다.'),
                 ('방향키','Party는 좌우로 캐릭터, 상하로 스킨을 고릅니다. Collection은 반대입니다.'),
             )),
@@ -1986,19 +2068,20 @@ class Overlay:
                 ('Party 카드 본문 두 번 클릭','미리보기와 버튼 바깥을 누르면 해당 캐릭터의 일반 Collection을 엽니다.'),
                 ('파티 전용 Collection 캐릭터 두 번 클릭','미리보기 바깥의 캐릭터 영역을 누르면 해당 캐릭터의 일반 Collection을 엽니다.'),
                 ('휠','Party 미리보기와 Collection의 스킨 목록에서 스킨을 넘깁니다. 일반 Collection의 아이콘 보기에서는 캐릭터를 이동합니다.'),
-                ('게임에서 휠','팝업이 열려 있으면 Party와 일반 Collection의 목록 보기에서 스킨을, 아이콘 보기와 파티 전용 Collection에서 캐릭터를 넘깁니다.'),
+                ('게임에서 휠','팝업이 닫혀 있어도 로드된 온필드 패키지 스킨을 넘깁니다.'),
+                ('팝업이 열린 상태에서 휠','파티 전용 Collection에서는 캐릭터를 넘깁니다. 온필드 패키지가 없으면 Party와 목록 보기에서는 스킨을, 아이콘 보기에서는 캐릭터를 넘깁니다.'),
                 ('이미지 편집 휠','미리보기의 크롭 크기를 조정합니다.'),
                 ('좌우 드래그','파티 전용 Collection의 아치를 돌립니다. 손을 떼면 선택한 스킨을 준비합니다.'),
                 ('카드 드래그','Party에 보이는 카드 순서를 수동으로 정렬합니다.'),
-                ('오른쪽 클릭','미리보기에 우클릭하면 마지막 리로드 때 적용된 스킨을 보여줍니다. Collection 창 여백에서 우클릭하면 파티 슬롯이나 캐릭터 지정 메뉴가 열립니다.'),
+                ('오른쪽 클릭','Collection 목록 보기의 미리보기에서 스킨 파일을 관리합니다. 다른 미리보기에서는 현재 적용 스킨을 확인하고, Collection 여백에서는 캐릭터 지정 메뉴를 엽니다.'),
             )),
             ('아이콘',(
                 ('★ / ☆','최우선 스킨으로 지정하거나 불러옵니다. 캐릭터마다 하나만 지정할 수 있습니다.'),
                 ('✎','출력할 미리보기를 조정합니다.'),
                 ('🐞︎','제외한 스킨만 표시해 고장 난 스킨을 확인하고 고칠 수 있게 합니다.'),
                 ('⊘','스킨을 변경 후보에서 제외하거나 제외를 해제합니다.'),
-                ('📄','해당 캐릭터의 일반 Collection을 엽니다.'),
-                ('ALL','마우스를 올리면 파티 전체의 스킨 변경과 디버그 메뉴가 열립니다.'),
+                ('⌘','RSM 스킨 패키지를 켜거나 이전 스킨으로 되돌립니다.'),
+                ('ALL','마우스를 올리면 파티 전체의 스킨 변경과 디버그 메뉴가 열립니다. ⌘는 파티 패키지를 한 번에 켜거나 끕니다.'),
                 ('파티 편성','마우스를 올리면 파티 편성 보관·불러오기·갱신 메뉴가 열립니다.'),
                 ('⬚','팝업에 보이는 파티 편성을 보관합니다.'),
                 ('▣','보관한 파티 편성을 팝업에 다시 불러옵니다.'),
@@ -2079,7 +2162,7 @@ class Overlay:
                 if description:text(description,content)
                 return content
             if section is None:
-                for label,icon in [('화면','◐'),('입력','⌨'),('여행자 설정','◇'),('트래킹 경로','▣'),('고급 설정','⛭'),('프로그램 종료','⏻')]:btn(icon+'  '+label+'  ›',lambda a=label:page(a),fg=self.c['ban'] if label=='프로그램 종료' else self.c['text'])
+                for label,icon in [('화면','◐'),('입력','⌨'),('여행자 설정','◇'),('트래킹 경로','▣'),('고급 설정','⛭'),('RSM 통합 스킨','⌘'),('프로그램 종료','⏻')]:btn(icon+'  '+label+'  ›',lambda a=label:page(a),fg=self.c['ban'] if label=='프로그램 종료' else self.c['text'])
             elif section=='화면':
                 appearance=group('테마와 불투명도')
                 btn('현재 테마 · '+('다크' if self.theme=='dark' else '라이트'),
@@ -2112,6 +2195,20 @@ class Overlay:
                                bg=self.c['panel'],fg=self.c['text'],selectcolor=self.c['panel'],
                                activebackground=self.c['panel'],activeforeground=self.c['text'],
                                font=self.font(),anchor='w').pack(fill='x',pady=(self.px(4),0))
+                hide_status=tk.BooleanVar(master=w,value=self.app.config.get('overlay_hide_status_hotkeys',False))
+                def save_hide_status():
+                    previous=self.app.config.get('overlay_hide_status_hotkeys',False)
+                    self.app.config['overlay_hide_status_hotkeys']=hide_status.get()
+                    try:self.app.save_config()
+                    except OSError as exc:
+                        self.app.config['overlay_hide_status_hotkeys']=previous
+                        hide_status.set(previous)
+                        self.status('설정 저장 실패 · '+str(exc))
+                tk.Checkbutton(transition,text='Status 창 끄기',variable=hide_status,command=save_hide_status,
+                               bg=self.c['panel'],fg=self.c['text'],selectcolor=self.c['tile'],
+                               activebackground=self.c['panel'],activeforeground=self.c['text'],
+                               font=self.font(),anchor='w').pack(fill='x',pady=(self.px(4),0))
+                text('F9, F11, Alt+R로 닫힌 Status 창을 열지 않습니다.',transition)
                 motion=group('모션 프레임 (FPS)','창 전환과 스크롤에 적용합니다. 기존 간격은 약 67 FPS입니다.')
                 rates=tk.Frame(motion,bg=self.c['panel'])
                 rates.pack(fill='x',pady=(self.px(4),0))
@@ -2198,23 +2295,24 @@ class Overlay:
             elif section=='고급 설정':
                 timer=group('스킨 타이머','설정한 시간마다 선택한 범위의 스킨을 자동으로 변경합니다.')
                 timer_enabled=tk.BooleanVar(master=w,value=bool(self.app.config.get('global_random_enabled',False)))
-                timer_minutes=tk.StringVar(master=w,value=str(self.app.random_timer_minutes()))
+                timer_min=timer_minimum(self.app.config)
+                timer_interval=tk.StringVar(master=w,value=str(self.app.random_timer_seconds()))
                 timer_scope=tk.StringVar(master=w,value=self.app.random_timer_scope())
                 timer_quiet=tk.BooleanVar(master=w,value=bool(self.app.config.get('global_random_quiet',False)))
                 row=tk.Frame(timer,bg=self.c['panel'])
                 row.pack(fill='x',pady=self.px(4))
                 tk.Checkbutton(row,text='사용',variable=timer_enabled,bg=self.c['panel'],fg=self.c['text'],
                                selectcolor=self.c['tile'],activebackground=self.c['panel'],font=self.font()).pack(side='left')
-                tk.Spinbox(row,from_=1,to=60,textvariable=timer_minutes,width=5,font=self.font()).pack(side='left',padx=self.px(5))
-                self.label(row,'분',font=('Segoe UI',10)).pack(side='left')
+                tk.Spinbox(row,from_=timer_min,to=600,textvariable=timer_interval,width=5,font=self.font()).pack(side='left',padx=self.px(5))
+                self.label(row,'초',font=('Segoe UI',10)).pack(side='left')
                 def save_timer():
                     try:
-                        value=int(timer_minutes.get())
-                        if not 1<=value<=60:raise ValueError
+                        value=int(timer_interval.get())
+                        if not timer_min<=value<=600:raise ValueError
                         use_timer=timer_enabled.get()
                         self.app.configure_random_timer(use_timer,value,timer_scope.get(),quiet=timer_quiet.get())
-                        feedback.configure(text=f'타이머 켜짐 · {value}분 후부터 적용' if use_timer else '타이머 꺼짐')
-                    except (ValueError,tk.TclError):feedback.configure(text='1~60분을 입력하세요.')
+                        feedback.configure(text=f'타이머 켜짐 · {value}초 후부터 적용' if use_timer else '타이머 꺼짐')
+                    except (ValueError,tk.TclError):feedback.configure(text=f'{timer_min}~600초를 입력하세요.')
                     except OSError as exc:feedback.configure(text=f'타이머 설정 저장 실패 · {exc}')
                 self.button(row,'저장',save_timer).pack(side='right')
                 scope_row=tk.Frame(timer,bg=self.c['panel'])
@@ -2244,27 +2342,90 @@ class Overlay:
                 scope_group=group('스킨 적용 범위','범위 밖에서는 게임에 기본 스킨이 적용됩니다. Collection에서 고른 스킨은 저장됩니다.')
                 scope=getattr(self.app.manager,'scope',None)
                 scope_value=tk.StringVar(master=w,value=scope.mode if scope is not None else 'all')
+                keep_traveler=tk.BooleanVar(master=w,value=getattr(scope,'keep_traveler',False))
                 scope_feedback=self.label(scope_group,'',anchor='w',justify='left',wraplength=self.px(238),
                                           fg=self.c['muted'],font=('Segoe UI',10))
                 def finish_scope(mode,message):
                     if scope_feedback.winfo_exists():
                         scope_value.set(mode)
+                        keep_traveler.set(getattr(getattr(self.app.manager,'scope',None),'keep_traveler',False))
                         scope_feedback.configure(text=message)
-                def change_scope():
-                    try:self.app.set_skin_scope(scope_value.get(),finish_scope)
+                def change_scope(**options):
+                    current=getattr(self.app.manager,'scope',None)
+                    current_mode=current.mode if current is not None else 'all'
+                    mode=current_mode if options else scope_value.get()
+                    try:self.app.set_skin_scope(mode,finish_scope,**options)
                     except (ValueError,OSError,RuntimeError) as exc:
-                        finish_scope(scope.mode if scope is not None else 'all',str(exc))
+                        finish_scope(current_mode,str(exc))
                 for mode,label in SCOPE_LABELS.items():
                     tk.Radiobutton(scope_group,text=label,value=mode,variable=scope_value,command=change_scope,
                                    bg=self.c['panel'],fg=self.c['text'],selectcolor=self.c['tile'],
                                    activebackground=self.c['panel'],activeforeground=self.c['text'],
                                    font=self.font(),anchor='w').pack(fill='x')
                 text('온 필드 범위의 F11은 마지막으로 확인한 온필드 스킨을 랜덤 변경합니다.',scope_group)
+                tk.Checkbutton(scope_group,text='여행자 스킨 항상 적용',variable=keep_traveler,
+                               command=lambda:change_scope(keep_traveler=keep_traveler.get()),
+                               bg=self.c['panel'],fg=self.c['text'],selectcolor=self.c['tile'],
+                               activebackground=self.c['panel'],activeforeground=self.c['text'],
+                               font=self.font(),anchor='w').pack(fill='x')
+                text('온필드나 파티 밖에서도 루미네와 아이테르의 스킨 선택을 적용합니다.',scope_group)
                 scope_feedback.pack(fill='x')
+                hud=group('HUD 변경 시간','숫자키 입력 후 온필드 번호판을 처음 확인할 때까지 기다리는 시간입니다.')
+                hud_row=tk.Frame(hud,bg=self.c['panel'])
+                hud_row.pack(fill='x',pady=self.px(4))
+                hud_delay=tk.StringVar(master=w,value=f'{hud_change_delay_ms(self.app.config)/1000:.2f}')
+                tk.Spinbox(hud_row,from_=HUD_CHANGE_DELAY_MIN_MS/1000,to=HUD_CHANGE_DELAY_MAX_MS/1000,
+                           increment=HUD_CHANGE_DELAY_STEP_MS/1000,format='%0.2f',textvariable=hud_delay,
+                           width=5,font=self.font()).pack(side='left',padx=self.px(5))
+                self.label(hud_row,'초',font=('Segoe UI',10)).pack(side='left')
+                hud_feedback=self.label(hud,'',anchor='w',fg=self.c['muted'],font=('Segoe UI',10),
+                                        justify='left',wraplength=self.px(238))
+                hud_feedback.pack(side='bottom',fill='x')
+                def save_hud_delay():
+                    try:
+                        value=parse_hud_change_delay(hud_delay.get())
+                    except ValueError as exc:
+                        hud_feedback.configure(text=str(exc))
+                        return
+                    previous=hud_change_delay_ms(self.app.config)
+                    self.app.config['hud_change_delay_ms']=value
+                    try:self.app.save_config()
+                    except (OSError,ValueError) as exc:
+                        self.app.config['hud_change_delay_ms']=previous
+                        hud_feedback.configure(text=f'HUD 변경 시간 저장 실패 · {exc}')
+                        return
+                    hud_delay.set(f'{value/1000:.2f}')
+                    hud_feedback.configure(text='저장됨')
+                self.button(hud_row,'저장',save_hud_delay).pack(side='right')
                 if self.model.debug_skins:
                     debug=group('디버그')
                     btn('디버그 모두 종료',lambda:(close(),self.app.overlay_party_action(
                         list(self.model.debug_skins),'debug_off')),debug)
+            elif section=='RSM 통합 스킨':
+                packages=group('스킨 패키지')
+                package_only=tk.BooleanVar(master=w,value=self.app.config.get('package_only',False))
+                feedback=self.label(packages,'',anchor='w',wraplength=self.px(245),fg=self.c['muted'])
+                def finish_package_only(message):
+                    if not feedback.winfo_exists():return
+                    package_only.set(self.app.config.get('package_only',False))
+                    package_only_button.configure(state='normal')
+                    feedback.configure(text=message)
+                def change_package_only():
+                    try:
+                        feedback.configure(text='스킨 패키지 확인 중…')
+                        self.app.set_package_only(package_only.get(),done=finish_package_only)
+                        if self.app.busy:package_only_button.configure(state='disabled')
+                    except (OSError,ValueError) as exc:
+                        finish_package_only(str(exc))
+                package_only_button=tk.Checkbutton(packages,text='스킨 패키지 한정 변경',variable=package_only,command=change_package_only,
+                               bg=self.c['panel'],fg=self.c['text'],selectcolor=self.c['tile'],
+                               activebackground=self.c['panel'],activeforeground=self.c['text'],
+                               font=self.font(),anchor='w')
+                package_only_button.pack(fill='x')
+                text('켜면 설치된 패키지를 적용합니다. 일반 스킨도 준비할 수 있으며 직접 리로드할 때 반영됩니다.',packages)
+                feedback.pack(fill='x')
+                btn('모든 캐릭터 스킨 패키지 제작',lambda:self.package_job_dialog('build'),packages)
+                btn('모든 캐릭터 스킨 패키지 삭제',self.confirm_delete_packages,packages,fg=self.c['ban'])
             elif section=='프로그램 종료':
                 text('프로그램과 등록된 단축키를 종료합니다.');btn('종료',self.app.close,fg=self.c['ban'])
             def bind_settings_scroll(widget):
@@ -2377,7 +2538,7 @@ class Overlay:
         w=self.make_party_menu(self.all_button)
         if w is None:return
         ids=tuple(self.model.party)
-        for symbol,action in [('⚅','random'),('★','preferred'),('🌱','default'),('📖','party_view'),('🐞','debug')]:
+        for symbol,action in [('⚅','random'),('★','preferred'),('🌱','default'),('⌘','package'),('📖','party_view'),('🐞','debug')]:
             b=self.menu_icon(w,symbol,lambda:None)
             if action=='party_view':
                 def toggle(button=b):
@@ -2387,6 +2548,15 @@ class Overlay:
                     if self.party_collection_enabled:
                         self.prepare_icon_entry(True,self.model.selected,'')
                 b.configure(command=toggle,**self.party_view_colors(self.party_collection_enabled))
+            elif action=='package':
+                eligible=[cid for cid in ids if self.known(cid) and any(
+                    name not in self.collection_info(cid)['excluded_skins'] for name in pack_names(self.collection_info(cid)))
+                    and cid not in self.model.debug_skins]
+                active=bool(eligible) and all(self.party_pack_selected(cid,self.skin(cid)) for cid in eligible)
+                def toggle_packages():
+                    self.close_all_menu()
+                    self.app.toggle_party_packs(ids)
+                b.configure(command=toggle_packages,state='normal' if eligible else 'disabled',**self.party_view_colors(active))
             elif action=='debug':self.action_clicks.bind(b,('all','debug'),lambda:self.app.overlay_debug(ids),self.app.overlay_reload)
             else:self.action_clicks.bind(b,('all',action),lambda a=action:self.app.overlay_party_action(ids,a),self.app.overlay_reload)
         self.show_party_menu(w,self.all_button)
@@ -2419,6 +2589,7 @@ class Overlay:
     def preview_asset(self,cid,skin,kind):
         if kind=='portrait':
             return self.portrait_path(cid),None
+        if is_pack_name(skin):return RESOURCE_ROOT/PACK_PREVIEW_FILE,None
         return self.cached_preview(cid,skin),self.store.get(cid,skin,'square' if kind=='icon' else kind)
 
     def preview_pixels(self,path,kind,box,stamp):
@@ -2460,7 +2631,7 @@ class Overlay:
 
     @staticmethod
     def preview_size(im,kind,size):
-        if kind!='portrait':return ImageOps.fit(im,size,Image.Resampling.LANCZOS)
+        if kind not in ('portrait','pack'):return ImageOps.fit(im,size,Image.Resampling.LANCZOS)
         im=im.copy()
         im.thumbnail(size,Image.Resampling.LANCZOS)
         canvas=Image.new('RGBA',size)
@@ -2471,12 +2642,23 @@ class Overlay:
         if kind=='icon':
             mask=Image.new('L',size)
             ImageDraw.Draw(mask).rounded_rectangle((0,0,size[0]-1,size[1]-1),radius=max(3,size[0]//7),fill=255)
-            im.putalpha(mask)
+            im.putalpha(ImageChops.multiply(im.getchannel('A'),mask))
         if angle:im=im.rotate(-angle,resample=Image.Resampling.BICUBIC,expand=True)
         return ImageTk.PhotoImage(im,master=self.win)
 
     def img(self,cid,skin,kind,size,angle=0):
         try:
+            if is_pack_name(skin) and kind!='portrait':
+                path=RESOURCE_ROOT/PACK_PREVIEW_FILE
+                stamp=path.stat()
+                key=('pack',kind,size,stamp.st_mtime_ns,stamp.st_size,angle)
+                photo=self.cache.get(key)
+                if photo is None:
+                    im=self.preview_pixels(path,kind,None,stamp)
+                    if im is None:return None
+                    photo=self.preview_photo(self.preview_size(im,'pack',size),kind,size,angle)
+                    self.cache.put(key,photo)
+                return photo
             if self.app.manager is not None and kind in ('icon','portrait'):
                 key=self.icon_entry_key(cid,skin)
                 if key in self.icon_entry_sources:
@@ -2501,6 +2683,7 @@ class Overlay:
             return photo
         except Exception:return None
     def cached_preview(self,cid,skin):
+        if is_pack_name(skin):return RESOURCE_ROOT/PACK_PREVIEW_FILE
         if skin is None or not self.known(cid):return None
         manager=self.app.manager
         folder=manager.preview_folder(cid,skin)
@@ -2523,7 +2706,7 @@ class Overlay:
     def action(self,cid,action,reload=False,skin=None):
         self.action_clicks.cancel()
         if not self.known(cid) or not self.app.overlay_allowed():return
-        before=self.skin(cid)
+        before=self.collection_choices(cid,party=True)[0] if self.party_view_return is not None else self.skin(cid)
         self.cancel_collection_wheel()
         self.applied_preview=None
         self.motion=(cid,before,action,skin)
@@ -2534,7 +2717,8 @@ class Overlay:
         cid=self.model.selected
         if not self.known(cid):return
         if self.stage==2 and self.icon_mode:
-            current=self.skin(cid);skins=carousel_skins(self.app.manager.db.data['characters'][cid],current);i=skins.index(current);j=max(0,min(len(skins)-1,i+(1 if action=='next' else -1)))
+            current,skins,_=self.collection_choices(cid,party=self.party_view_return is not None)
+            i=skins.index(current);j=max(0,min(len(skins)-1,i+(1 if action=='next' else -1)))
             if i!=j:self.action(cid,'select',False,skins[j])
         else:self.action(cid,action)
     def arrow(self,direction):
@@ -2622,6 +2806,9 @@ class Overlay:
         if not self.known(cid) or not self.app.overlay_allowed():return 'break'
         m=tk.Menu(self.win,tearoff=False);m.add_command(label='캐릭터 지정',command=lambda:self.app.manual_assign(cid,None))
         for i in range(4):m.add_command(label=f'파티{i+1} 지정',command=lambda j=i:self.app.manual_assign(cid,j),state='normal' if i<=len(self.model.party) else 'disabled')
+        if self.stage==2 and cid in self.app.manager.db.data['characters']:
+            m.add_separator()
+            m.add_command(label='RSM 스킨 패키지 만들기',command=lambda:self.app.create_fast_switch_pack(cid))
         self.activity()
         try:m.tk_popup(e.x_root,e.y_root)
         finally:m.grab_release()
@@ -2642,6 +2829,119 @@ class Overlay:
         if self.stage==2 and not self.icon_mode:self.reveal_grid_skin(applied)
         self.motion=None
         self.activity()
+        return 'break'
+
+    def create_package_dialog(self,cid,names):
+        if not names:
+            self.package_job_dialog('build',cid=cid)
+            return
+        parent=self.popup or self.win
+        self.modal=True
+        self.cancel_fade()
+        try:
+            if len(names)>1:
+                options='\n'.join(f'{index}. {name}' for index,name in enumerate(names,1))
+                choice=simpledialog.askinteger('덮어쓸 패키지 선택',options,initialvalue=1,
+                                               minvalue=1,maxvalue=len(names),parent=parent)
+                if choice is None:return
+                name=names[choice-1]
+            else:name=names[0]
+            confirmed=messagebox.askyesno('스킨 패키지 덮어쓰기',f'「{name}」을 새 패키지로 덮어쓸까요?',parent=parent)
+        finally:self.modal=False;self.activity()
+        if confirmed:self.package_job_dialog('build',cid=cid,overwrite=name)
+
+    def confirm_delete_packages(self):
+        self.modal=True
+        self.cancel_fade()
+        try:
+            confirmed=messagebox.askyesno('스킨 패키지 전체 삭제','모든 캐릭터의 스킨 패키지를 삭제할까요?',
+                                           parent=self.popup or self.win)
+        finally:self.modal=False;self.activity()
+        if confirmed:self.package_job_dialog('delete')
+
+    def package_job_dialog(self,action,*,cid=None,overwrite=None):
+        if self.app.busy:return
+        parent=self.popup or self.win
+        title='스킨 패키지 삭제' if action=='delete' else '스킨 패키지 제작'
+        window=tk.Toplevel(parent)
+        window.title(title)
+        window.transient(parent)
+        window.attributes('-topmost',True)
+        window.configure(bg=self.c['panel'])
+        window.resizable(False,False)
+        self.cancel_fade()
+        self.modal=True
+        job=None
+        finished=False
+        message=self.label(window,'작업 준비 중…',bg=self.c['panel'],anchor='w',justify='left',wraplength=self.px(295),
+                           width=38,font=self.font(11))
+        message.pack(fill='x',padx=self.px(12),pady=(self.px(12),self.px(5)))
+        meter=ttk.Progressbar(window,length=self.px(286),mode='determinate')
+        meter.pack(fill='x',padx=self.px(12),pady=self.px(4))
+        actions=tk.Frame(window,bg=self.c['panel'])
+        actions.pack(fill='x',padx=self.px(12),pady=self.px(8))
+        def cancel():
+            if finished:
+                window.grab_release()
+                window.destroy()
+                self.modal=False
+                self.activity()
+            elif job is not None:
+                accepted=job()
+                cancel_button.configure(state='disabled')
+                message.configure(text='취소 요청됨 · 이전 상태로 복구 중…' if accepted else '변경 확정 · 정리 중…')
+        cancel_button=self.button(actions,'취소',cancel)
+        cancel_button.pack(side='right')
+        window.protocol('WM_DELETE_WINDOW',cancel)
+        window.bind('<Escape>',lambda _:cancel())
+        def progress(done,total,phase):
+            if not window.winfo_exists():return
+            meter.configure(maximum=max(1,total),value=done)
+            if cancel_button.cget('state')=='normal':
+                message.configure(text=f'{done} / {total}\n{phase}')
+            if phase=='변경 확정 · 정리 중':cancel_button.configure(state='disabled')
+        def done(result,detail):
+            nonlocal finished
+            finished=True
+            if not window.winfo_exists():
+                self.modal=False
+                return
+            message.configure(text=result)
+            cancel_button.configure(text='닫기',state='normal')
+            if detail:
+                self.button(actions,'호환성 상세',lambda:messagebox.showinfo(title,detail,parent=window)).pack(side='left')
+        try:
+            job=self.app.start_pack_job(action,cid=cid,overwrite=overwrite,progress=progress,done=done)
+        except (OSError,ValueError,RuntimeError) as exc:done(str(exc),'')
+        window.update_idletasks()
+        window.grab_set()
+        window.focus_set()
+
+    def skin_context_menu(self,event,cid,skin):
+        if not self.known(cid) or not self.app.overlay_allowed():return 'break'
+        if skin is None:return self.show_applied_preview(cid)
+        menu=tk.Menu(self.win,tearoff=False)
+        if not is_pack_name(skin):
+            menu.add_command(label='이름변경',command=lambda:self.edit_skin_labels(cid,skin,'name'))
+        menu.add_command(label='별칭변경',command=lambda:self.edit_skin_labels(cid,skin,'alias'))
+        def explore():
+            try:
+                path=self.app.manager.preview_folder(cid,skin)
+                if path is None:raise FileNotFoundError('스킨 폴더를 찾을 수 없습니다.')
+                os.startfile(str(path))
+            except (AttributeError,OSError,ValueError) as exc:self.app.status.set(f'탐색기 열기 실패 · {exc}')
+        def delete():
+            self.modal=True
+            self.cancel_fade()
+            try:confirmed=messagebox.askyesno('스킨 삭제',f'「{skin}」 스킨 폴더를 휴지통으로 보낼까요?',parent=self.win)
+            finally:self.modal=False;self.activity()
+            if confirmed:self.app.change_skin_file(cid,skin,'delete')
+        menu.add_command(label='탐색기 열기',command=explore)
+        menu.add_command(label='삭제',command=delete)
+        self.action_clicks.cancel()
+        self.activity()
+        try:menu.tk_popup(event.x_root,event.y_root)
+        finally:menu.grab_release()
         return 'break'
 
     def slide(self,canvas,tag,dx,dy,duration=170):
@@ -2713,12 +3013,24 @@ class Overlay:
         if old and old[0]!=skin and self.motion and self.motion[0]==cid:
             direction=-1 if self.motion[2]=='back' else 1
             offset=0.
-            if getattr(cv,'swipe_transition',None) is not None:offset,direction=cv.swipe_transition
+            if getattr(cv,'swipe_transition',None) is not None:
+                offset,direction=cv.swipe_transition
+                cv.swipe_transition=None
             self.paint_thumb(cv,cid,old[0],size,offset,'old')
             cv.tag_raise('new')
             start_y=direction*size[1]+offset
             cv.move('new',0,start_y)
             self.animate_thumb(cv,('new','old'),-start_y,lambda:self.delete_thumb_layer(cv,'old'))
+
+    def reset_party_swipe(self,cid):
+        card=self.party_cards.get(cid)
+        if card is None:return
+        canvas=card[3]
+        transition=getattr(canvas,'swipe_transition',None)
+        if transition is not None:
+            canvas.swipe_transition=None
+            self.animate_thumb(canvas,('new','swipe_preview'),-transition[0],
+                               lambda:self.delete_thumb_layer(canvas,'swipe_preview'),.14)
 
     def bind_party_swipe(self,canvas,cid):
         key=(cid,'preview')
@@ -2731,7 +3043,16 @@ class Overlay:
                 skin,size=canvas.signature
                 canvas.signature=None
                 self.update_thumb(canvas,cid,skin,size)
-            canvas.swipe={'x':event.x_root,'y':event.y_root,'offset':0.,'direction':0,'candidate':None}
+            info=self.collection_info(cid) or {}
+            package=self.party_pack_selected(cid,self.skin(cid))
+            loaded=info.get('overlay_reloaded_skin')
+            pack=self.party_pack_preview(cid,loaded) if package and is_pack_name(loaded) else None
+            names=pack_member_names(self.app.manager,cid,pack) if pack is not None else (
+                () if package else info.get('known_skins',()))
+            skins=[skin for skin in names if skin in info.get('known_skins',()) and skin not in info.get('excluded_skins',())
+                   and not is_pack_name(skin)]
+            canvas.swipe={'x':event.x_root,'y':event.y_root,'offset':0.,'direction':0,'candidate':None,
+                          'package':package,'skins':skins}
             return 'break'
 
         def move(event):
@@ -2740,8 +3061,7 @@ class Overlay:
             dy=event.y_root-drag['y']
             if not drag['direction'] and (abs(dy)<self.px(6) or abs(dy)<=abs(event.x_root-drag['x'])):return
             current,size=canvas.signature
-            info=self.collection_info(cid)
-            skins=[skin for skin in info['known_skins'] if skin not in info['excluded_skins']]
+            skins=drag['skins']
             if not skins:return
             direction=1 if dy<0 else -1
             index=skins.index(current) if current in skins else (-1 if direction==1 else 0)
@@ -2769,12 +3089,14 @@ class Overlay:
                 self.delete_thumb_layer(canvas,'swipe_preview')
             if abs(drag['offset'])>=max(self.px(21),canvas.signature[1][1]*.2):
                 canvas.swipe_transition=(drag['offset'],drag['direction'])
-                try:
-                    if self.action(cid,'select',False,drag['candidate']):
-                        clear_preview()
+                if drag['package']:
+                    if self.app.switch_party_pack_from_wheel(cid,drag['direction']):
                         return 'break'
-                finally:
+                elif self.action(cid,'select',False,drag['candidate']):
                     canvas.swipe_transition=None
+                    clear_preview()
+                    return 'break'
+                canvas.swipe_transition=None
             self.animate_thumb(canvas,('new','swipe_preview'),-drag['offset'],clear_preview,.14)
             return 'break'
 
@@ -2824,12 +3146,14 @@ class Overlay:
             star=self.square_button(card,'☆',lambda:None);ban=self.square_button(card,'⊘',lambda:None);edit=self.square_button(card,'✎',lambda:None)
             row=tk.Frame(card,bg=self.c['panel']);row.pack(pady=(3,self.px(11)))
             self.bind_card_surface(row,cid,body,canvas)
-            for symbol,action in [('⚅','random'),('★','preferred'),('🌱','default'),('📄','book'),('🐞','debug')]:
+            for symbol,action in [('⚅','random'),('★','preferred'),('🌱','default'),('⌘','pack'),('🐞','debug')]:
                 b=self.button(row,symbol,lambda:None,padx=self.px(2),pady=1,font=('Segoe UI Symbol',10));b.pack(side='left',padx=1)
                 if action=='debug':
                     self.debug_buttons[cid]=b;self.action_clicks.bind(b,(cid,'debug'),lambda c=cid:self.app.overlay_debug([c]),self.app.overlay_reload)
-                elif action!='book':self.bind_action(b,cid,action)
-                else:b.configure(command=lambda c=cid:self.open_character(c))
+                elif action=='pack':
+                    self.pack_buttons[cid]=b
+                    b.configure(command=lambda c=cid:self.app.toggle_party_pack(c))
+                else:self.bind_action(b,cid,action)
             self.party_cards[cid]=(card,portrait,name,thumb,star,ban,edit,row)
             self.bind_card_repeat(card,cid)
         self.update_party_cards()
@@ -2846,7 +3170,7 @@ class Overlay:
         retarget=False
         for i,cid in enumerate(self.model.party):
             card,p,name,thumb,star,ban,edit,row=self.party_cards[cid];active=cid==self.model.active;selected=cid==self.model.selected;skin=self.skin(cid)
-            tint=('#303b4c' if self.theme=='dark' else '#dceafa') if active else self.c['panel']
+            tint=self.party_card_tint(active)
             target=float(selected)
             if not hasattr(card,'emphasis'):
                 card.emphasis=card.emphasis_target=thumb.emphasis=target
@@ -2857,21 +3181,32 @@ class Overlay:
                 retarget=True
             x=offset+i*pitch+(pitch-card_width)//2
             newpos[cid]=(x,0)
-            sig=(active,selected,skin,preview_size)
-            info=self.app.manager.db.data['characters'][cid] if self.known(cid) else {};preferred=info.get('preferred_skin')==skin and skin is not None;banned=skin in info.get('excluded_skins',[]);debug=cid in self.model.debug_skins;sig+=(preferred,banned,debug,bool(info.get("excluded_skins")))
+            info=self.app.manager.db.data['characters'][cid] if self.known(cid) else {}
+            pack_ready=bool(pack_names(info))
+            pack_selected=pack_ready and self.party_pack_selected(cid,skin)
+            if pack_selected:
+                loaded=info.get('overlay_reloaded_skin')
+                if not is_pack_name(skin):skin=loaded
+                if skin==loaded and cid not in self.model.pending:
+                    pack=self.party_pack_preview(cid,skin)
+                    if pack is not None and info.get('overlay_loaded_pack_digest',pack.digest)==pack.digest:
+                        actual=selected_variant(self.app.manager,cid,pack)
+                        if actual in info['known_skins']:skin=actual
+            sig=(active,selected,skin,preview_size,pack_ready,pack_selected)
+            preferred=info.get('preferred_skin')==skin and skin is not None;banned=skin in info.get('excluded_skins',[]);debug=cid in self.model.debug_skins;sig+=(preferred,banned,debug,bool(info.get("excluded_skins")))
             if cid in self.debug_buttons:self.debug_buttons[cid].configure(bg=self.c["ban"] if debug else self.c["tile"],fg=self.c["bg"] if debug else self.c["text"] if info.get("excluded_skins") else self.c["muted"])
             if getattr(card,'signature',None)!=sig:
                 card.signature=sig
-                card.itemconfigure(card.face,fill=tint)
-                row.configure(bg=tint)
-                p.master.configure(width=portrait_size[0],height=portrait_size[1],bg=tint)
-                p.configure(bg=tint)
-                thumb.configure(bg=tint)
+                button=self.pack_buttons[cid]
+                button.configure(state='normal' if pack_ready else 'disabled',
+                                 bg=self.c['accent'] if pack_selected else self.c['tile'],
+                                 fg=self.c['bg'] if pack_selected else self.c['text'])
+                p.master.configure(width=portrait_size[0],height=portrait_size[1])
+                self.paint_party_selection(card,p,name,thumb,row,cid,active,selected,tint)
                 self.draw_party_portrait(p,cid,card.emphasis)
-                title='Traveler' if cid in TRAVELER_NAMES else cid
-                name.configure(text=('● ' if active else '')+title,bg=tint,fg=self.c['accent'] if selected else self.c['text'],wraplength=preview_size[0],font=self.font(11,'Segoe UI','bold' if selected else 'normal'))
+                name.configure(wraplength=preview_size[0])
                 self.update_thumb(thumb,cid,skin,preview_size)
-                if skin and info:
+                if skin and info and not pack_selected and not is_pack_name(skin):
                     star.configure(text='★' if preferred else '☆',fg=self.c['star'] if preferred else self.c['muted'],command=lambda c=cid,s=skin:self.app.overlay_flag(c,s,'star'))
                     ban.configure(fg=self.c['ban'] if banned else self.c['muted'],command=lambda c=cid,s=skin:self.app.overlay_flag(c,s,'exclude'));edit.configure(command=lambda c=cid,s=skin:self.edit(c,s,'tall'))
                     for button,corner in ((star,'nw'),(ban,'ne'),(edit,'se')):self.corner(button,thumb,corner)
@@ -2885,6 +3220,20 @@ class Overlay:
                 card.placement=placement
         self.party_positions=newpos;self.motion=None
         if retarget and self.party_emphasis_job is None:self.animate_party_emphasis()
+
+    def party_card_tint(self,active):
+        if not active:return self.c['panel']
+        return '#303b4c' if self.theme=='dark' else '#dceafa'
+
+    def paint_party_selection(self,card,portrait,name,thumb,row,cid,active,selected,tint):
+        card.itemconfigure(card.face,fill=tint)
+        row.configure(bg=tint)
+        portrait.master.configure(bg=tint)
+        portrait.configure(bg=tint)
+        thumb.configure(bg=tint)
+        title='Traveler' if cid in TRAVELER_NAMES else cid
+        name.configure(text=('● ' if active else '')+title,bg=tint,fg=self.c['accent'] if selected else self.c['text'],
+                       font=self.font(11,'Segoe UI','bold' if selected else 'normal'))
 
     def draw_party_card_face(self,card):
         if not hasattr(card,'emphasis'):return
@@ -2936,12 +3285,69 @@ class Overlay:
         if not self.wheel_window_ready(1):return
         # Inactive-window scrolling can also send the game's wheel to this widget.
         if not self.game_handles_wheel():
-            self.action(cid,'back' if steps<0 else 'next')
+            return self.step_party_skin(cid,steps)
+
+    def party_pack_selected(self,cid,skin):
+        if not self.known(cid):return False
+        info=self.app.manager.db.data['characters'][cid]
+        if self.pending_icon_skin is not None and self.pending_icon_skin[0]==cid:
+            return is_pack_name(skin)
+        return is_pack_name(skin) or (is_pack_name(info.get('overlay_reloaded_skin')) and cid not in self.model.pending)
+
+    def party_pack_preview(self,cid,name):
+        manager=self.app.manager
+        key=(cid,name)
+        cache=self.party_pack_previews
+        previous=cache.get(key)
+        if previous is None or previous[0] is not manager:
+            previous=cache[key]=(manager,known_pack(manager,cid,name))
+        return previous[1]
+
+    def loaded_party_pack(self,cid):
+        info=self.collection_info(cid) or {}
+        name=info.get('overlay_reloaded_skin')
+        if not is_pack_name(name) or name not in info.get('known_skins',()) or cid in self.model.debug_skins:
+            return None
+        pack=self.party_pack_preview(cid,name)
+        expected=info.get('overlay_loaded_pack_digest')
+        if pack is None or (expected is not None and expected!=pack.digest):return None
+        if expected is None and pack.modifiers and pack.previous_digest:return None
+        return name,pack
+
+    def collection_choices(self,cid,*,party=False):
+        info=self.collection_info(cid)
+        loaded=self.loaded_party_pack(cid) if party else None
+        if loaded is None:
+            current=self.skin(cid)
+            return current,carousel_skins(info,current),None
+        name,pack=loaded
+        current=selected_variant(self.app.manager,cid,pack)
+        members=[skin for skin in pack_member_names(self.app.manager,cid,pack)
+                 if skin in info['known_skins'] and (skin==current or skin not in info['excluded_skins'])]
+        if current not in members:
+            current=name
+            members.insert(0,name)
+        return current,members,name
+
+    def step_party_skin(self,cid,steps):
+        if self.party_pack_selected(cid,self.skin(cid)):
+            self.action_clicks.cancel()
+            return self.app.switch_party_pack_from_wheel(cid,steps)
+        pending=getattr(self,'pending_icon_skin',None)
+        if abs(steps)>1 or (pending is not None and pending[0]==cid):
+            self.action_clicks.cancel()
+            return self.app.step_party_skin(cid,steps)
+        return self.action(cid,'back' if steps<0 else 'next') if steps else False
 
     def bind_card_surface(self,widget,cid,body,canvas):
         widget.bind('<ButtonPress-1>',lambda e:self.card_press(e,cid))
         widget.bind('<ButtonRelease-1>',lambda e:self.card_release(e,cid,body))
-        self.bind_wheel(widget,lambda steps:wheel_view(canvas,-120*steps))
+        def scroll(steps):
+            if self.party_pack_selected(cid,self.skin(cid)):
+                self.wheel_skin(cid,steps)
+            else:
+                wheel_view(canvas,-120*steps)
+        self.bind_wheel(widget,scroll)
 
     def bind_card_repeat(self,widget,cid):
         widget.party_card_id=cid
@@ -3179,6 +3585,19 @@ class Overlay:
         self.cancel_character_travel()
         self.applied_preview=None
         self.model.selected=cid;self.fill_grid();self.draw_list()
+
+    def list_pack_members(self,cid,info):
+        members=set()
+        for name in pack_names(info):
+            pack=self.party_pack_preview(cid,name)
+            if pack is not None:members.update(pack_member_names(self.app.manager,cid,pack))
+        return frozenset(members)
+
+    def list_skin_title(self,cid,info,skin,pack_members):
+        title=skin_title(info,skin,alternate=(cid,skin) in self.alias_view)
+        if skin in pack_members and not is_pack_name(skin):return '[RSM 스킨] '+title
+        return title
+
     def fill_grid(self):
         self.remember_scroll()
         newkey=self.model.selected
@@ -3186,14 +3605,20 @@ class Overlay:
         cid=self.model.selected
         db=getattr(self.app.manager,'db',None)
         info=self.collection_info(cid)
-        key=('icons' if self.icon_mode and info else cid, self.icon_mode,tuple(info['known_skins']) if info and not self.icon_mode else ())
+        skins=()
+        pack_members=frozenset()
+        if info and not self.icon_mode:
+            pack_members=self.list_pack_members(cid,info)
+            skins=collection_skin_order(tuple(info['known_skins']),pack_members)
+        key=('icons' if self.icon_mode and info else cid,self.icon_mode,skins)
         title=ko_name(db,cid)+'  '+cid+('  ●' if cid==self.model.active else '') if info else '스킨 없음'
         if key==self.grid_key:
             if title!=self.grid_title.cget('text'):self.grid_title.configure(text=title)
             if self.icon_mode and info:
                 self.icon_panel();return
-            if info:self.update_grid_cards(cid,info,self.skin(cid));return
+            if info:self.update_grid_cards(cid,info,self.skin(cid),pack_members=pack_members)
             return
+        if self.list_skin_motion is not None:self.cancel_collection_wheel()
         previous=self.grid_page
         page=self.grid_page=tk.Frame(self.gridhost,bg=self.c['panel'])
         self.grid_cards={};self.icon_canvas=None;self.party_detail_canvas=None;self.grid_canvas=None
@@ -3211,7 +3636,6 @@ class Overlay:
         def wheel(steps):self.queue_collection_wheel(steps,cid)
         for widget in (canvas,grid):self.bind_wheel(widget,wheel)
         canvas.bind('<Button-3>',lambda e:self.party_menu(e,cid));grid.bind('<Button-3>',lambda e:self.party_menu(e,cid))
-        skins=info['known_skins']
         side=self.px(145)
         reserve=side+self.px(7)
         cols=max(1,(self.size()[0]-self.px(280))//(reserve+self.px(14)))
@@ -3224,12 +3648,14 @@ class Overlay:
             card.preview.place(relx=.5,rely=.5,anchor='center')
             self.resize_grid_preview(card,cid,skin,chosen)
             self.bind_action(thumb,cid,'select',skin)
-            alias=(cid,skin) in self.alias_view
-            card_title=skin_title(info,skin,alternate=alias)
+            for item in (thumb,card.preview):
+                item.bind('<Button-3>',lambda event,s=skin:self.skin_context_menu(event,cid,s))
+            card_title=self.list_skin_title(cid,info,skin,pack_members)
             name=self.label(card,card_title,bg=self.c['accent'] if chosen else self.c['tile'],fg=self.c['bg'] if chosen else self.c['text'],wraplength=side,font=('Segoe UI',11),justify='left');name.pack(fill='x')
             star=ban=edit=None
             if skin is not None:
                 self.clicks.bind(name,(cid,skin,'name'),lambda double,c=cid,s=skin:self.name_action(c,s,double))
+            if skin is not None and not is_pack_name(skin):
                 star=self.square_button(card,'★' if info.get('preferred_skin')==skin else '☆',lambda s=skin:self.app.overlay_flag(cid,s,'star'),fg=self.c['star'] if info.get('preferred_skin')==skin else self.c['muted']);self.corner(star,thumb,'nw')
                 ban=self.square_button(card,'⊘',lambda s=skin:self.app.overlay_flag(cid,s,'exclude'),fg=self.c['ban'] if banned else self.c['muted']);self.corner(ban,thumb,'ne')
                 edit=self.square_button(card,'✎',lambda s=skin:self.edit(cid,s,'square'));self.corner(edit,thumb,'se')
@@ -3243,9 +3669,10 @@ class Overlay:
         if previous is not None and self.gridhost.winfo_ismapped() and not self.layout_preparing:
             page.place(x=self.gridhost.winfo_width()+1,y=0,relwidth=1,relheight=1)
             self.root.update_idletasks()
-            if self.icon_canvas is not None:
-                self.cancel_icon_previews(self.icon_canvas)
-                self.load_icon_previews(self.icon_canvas,prepare=True)
+            canvas=self.icon_canvas
+            if canvas is not None and canvas.master is page and not canvas.party_view:
+                self.cancel_icon_previews(canvas)
+                self.load_icon_previews(canvas,prepare=True)
         page.place(x=0,y=0,relwidth=1,relheight=1)
         page.lift()
         if previous is not None:
@@ -3271,9 +3698,11 @@ class Overlay:
         card.preview.configure(image=photo or '',text='' if photo else fallback)
         card.preview.place_configure(width=side,height=side)
 
-    def update_grid_cards(self,cid,info,current,*,resize=True):
+    def update_grid_cards(self,cid,info,current,*,resize=True,pack_members=None):
+        if pack_members is None:pack_members=self.list_pack_members(cid,info)
         for skin,(card,name,star,ban) in self.grid_cards.items():
-            chosen=skin==current;preferred=info.get('preferred_skin')==skin;excluded=skin in info['excluded_skins'];title=skin_title(info,skin,alternate=(cid,skin) in self.alias_view)
+            chosen=skin==current;preferred=info.get('preferred_skin')==skin;excluded=skin in info['excluded_skins']
+            title=self.list_skin_title(cid,info,skin,pack_members)
             sig=(chosen,preferred,excluded,title)
             if resize:self.resize_grid_preview(card,cid,skin,chosen)
             if getattr(card,'signature',None)==sig:continue
@@ -3287,18 +3716,45 @@ class Overlay:
             if key in self.alias_view:self.alias_view.remove(key)
             else:self.alias_view.add(key)
             self.fill_grid();return
-        if self.editor and self.editor.winfo_exists():return
+        self.edit_skin_labels(cid,skin,'alias' if is_pack_name(skin) else 'both')
+
+    def edit_skin_labels(self,cid,skin,field):
+        if self.app.busy or (self.editor and self.editor.winfo_exists()):return
         w=tk.Toplevel(self.win);self.editor=w;w.title('스킨 이름 편집');w.configure(bg=self.c['bg']);w.attributes('-topmost',True);w.transient(self.win)
         name=tk.StringVar(value=skin);alias=tk.StringVar(value=metadata(self.app.manager.db.data['characters'][cid],skin).get('alias',''))
-        for label,var in [('실제 폴더 이름',name),('별칭 (폴더는 변경하지 않음)',alias)]:
-            self.label(w,label,bg=self.c['bg']).pack(anchor='w',padx=12,pady=(10,3));tk.Entry(w,textvariable=var,width=42,bg=self.c['tile'],fg=self.c['text'],insertbackground=self.c['text'],relief='flat').pack(fill='x',padx=12,pady=3)
-        warning=self.label(w,'폴더명 변경은 실제 디스크에 반영됩니다.',bg=self.c['bg'],fg=self.c['muted'],wraplength=self.px(300),justify='left');warning.pack(padx=12,pady=5)
+        for kind,label,var in [('name','실제 폴더 이름',name),('alias','별칭',alias)]:
+            if field not in (kind,'both'):continue
+            self.label(w,label,bg=self.c['bg']).pack(anchor='w',padx=12,pady=(10,3))
+            entry=tk.Entry(w,textvariable=var,width=42,bg=self.c['tile'],fg=self.c['text'],insertbackground=self.c['text'],relief='flat')
+            entry.pack(fill='x',padx=12,pady=3)
+        warning=self.label(w,'' if field=='alias' else '폴더명 변경은 실제 디스크에 반영됩니다.',bg=self.c['bg'],fg=self.c['muted'],wraplength=self.px(300),justify='left');warning.pack(padx=12,pady=5)
+        def done(error):
+            if not w.winfo_exists():return
+            if error:warning.configure(text=error,fg=self.c['ban'])
+            else:
+                w.destroy();self.editor=None
+                self.activity()
         def save():
-            if self.app.busy:return
-            try:
-                new=rename_skin(self.app.manager,self.model,self.store,cid,skin,name.get(),alias.get());self.alias_view.discard((cid,skin));self.alias_view.discard((cid,new));self.cache.clear();self.clear_icon_entry_sources();self.preview_paths.clear();self.skin_snapshot.pop(cid,None);w.destroy();self.editor=None;self.app.status.set('스킨 이름 저장 · '+skin_title(self.app.manager.db.data['characters'][cid],new));self.render()
-            except Exception as exc:warning.configure(text=str(exc),fg=self.c['ban'])
+            if self.app.change_skin_file(cid,skin,'alias' if field=='alias' else 'name',
+                                         name=name.get(),alias=alias.get(),done=done):
+                warning.configure(text='저장 중…',fg=self.c['muted'])
         self.button(w,'저장',save).pack(fill='x',padx=12,pady=8);self.button(w,'취소',w.destroy).pack(fill='x',padx=12,pady=(0,8))
+        entry.focus_set()
+        w.bind('<Return>',lambda e:save())
+
+    def skin_file_changed(self,cid,old,new,old_path):
+        self.alias_view.discard((cid,old))
+        self.alias_view.discard((cid,new))
+        if old!=new:
+            self.preview_paths.pop(old_path,None)
+            self.party_pack_previews.pop((cid,old),None)
+            for cache in (self.icon_entry_sources,self.icon_entry_jobs):
+                for key in tuple(cache):
+                    if key[1:3]==(cid,old):
+                        item=cache.pop(key)
+                        if cache is self.icon_entry_jobs:item.cancel()
+            if self.applied_preview==(cid,old):self.applied_preview=None
+        self.refresh_content(cid,invalidate=old!=new)
     def set_icon_mode(self,mode):
         self.action_clicks.cancel()
         self.icon_entry_action=None
@@ -3354,7 +3810,8 @@ class Overlay:
         motion=self.list_skin_motion
         if motion is None:
             current=self.skin(cid)
-            skins=carousel_skins(self.collection_info(cid),current)
+            info=self.collection_info(cid)
+            skins=carousel_skins(info,current,pack_members=self.list_pack_members(cid,info))
             index=target=skins.index(current)
         else:
             _,skins,index,target=motion
@@ -3388,8 +3845,7 @@ class Overlay:
     def step_collection_skin(self,cid,steps):
         if not self.icon_mode:return self.queue_list_skin_motion(cid,steps)
         if cid!=self.model.selected or not self.known(cid):return False
-        current=self.skin(cid)
-        skins=carousel_skins(self.collection_info(cid),current)
+        current,skins,_=self.collection_choices(cid,party=self.party_view_return is not None)
         index=skins.index(current)
         target=max(0,min(len(skins)-1,index+steps))
         if index==target or not self.action(cid,'select',False,skins[target]):return False
@@ -3419,9 +3875,12 @@ class Overlay:
         if getattr(cv,'layout',None)!=layout:
             cv.delete('all');cv.configure(width=width);cv.layout=layout;cv.signatures={};cv.photos={};cv.preview_controls={}
         for i,char in enumerate(rows):
-            info=self.collection_info(char);skin=self.skin(char);focused=char==self.model.selected
+            info=self.collection_info(char)
+            skin,_,package=self.collection_choices(char,party=True)
+            if skin==package:skin=None
+            focused=char==self.model.selected
             star=skin is not None and info.get('preferred_skin')==skin;ban=skin in info['excluded_skins']
-            sig=(char,skin,focused,star,ban,char in self.model.debug_skins)
+            sig=(char,skin,focused,star,ban,package,char in self.model.debug_skins)
             tag=f'detail{i}'
             if cv.signatures.get(tag)==sig:continue
             cv.delete(tag);cv.signatures[tag]=sig;cv.photos[tag]=None
@@ -3431,11 +3890,14 @@ class Overlay:
             x=width/2;y=cy-side/2
             image_tag=tag+'image';image_tags=(tag,image_tag,'preview')
             cv.create_rectangle(x-side/2,y,x+side/2,y+side,fill=self.c['tile'],outline=self.c['accent'] if focused else self.c['muted'],width=2 if focused else 1,tags=image_tags)
-            self.party_source(self.icon_canvas,char,skin)
-            photo=self.party_photo(self.icon_canvas,char,skin,max(1,side-4),detail=True)
+            photo=None
+            if skin is not None or package is None:
+                self.party_source(self.icon_canvas,char,skin)
+                photo=self.party_photo(self.icon_canvas,char,skin,max(1,side-4),detail=True)
             if photo:cv.photos[tag]=photo;cv.create_image(x,y+side/2,image=photo,tags=image_tags)
-            elif skin is None:cv.create_text(x,y+side/2,text='기본',fill=self.c['muted'],font=self.font(9),width=side-4,tags=image_tags)
-            if skin is not None:
+            elif skin is None and package is None:cv.create_text(x,y+side/2,text='기본',fill=self.c['muted'],font=self.font(9),width=side-4,tags=image_tags)
+            for control in ('star','ban','edit'):cv.preview_controls.pop(tag+control,None)
+            if skin is not None and package is None and not is_pack_name(skin):
                 btn=min(self.px(19),max(10,side//3));half=side/2
                 for k,symbol,bx,by,color,fn in (
                     ('star','★' if star else '☆',x-half+btn/2,y+btn/2,self.c['star'] if star else self.c['text'],lambda c=char,s=skin:self.app.overlay_flag(c,s,'star')),
@@ -3474,7 +3936,7 @@ class Overlay:
             sources.move_to_end(key)
             return sources[key]
         im=None
-        kind='portrait' if skin is None else 'icon'
+        kind='portrait' if skin is None else 'pack' if is_pack_name(skin) else 'icon'
         try:
             entry=self.icon_entry_key(cid,skin)
             if entry in self.icon_entry_sources:
@@ -3498,14 +3960,14 @@ class Overlay:
         if photo is not None:return photo
         source=canvas.party_sources.get((cid,skin))
         if source is None:return None
-        kind='portrait' if skin is None else ('square' if detail else 'icon')
+        kind='portrait' if skin is None else 'pack' if is_pack_name(skin) else ('square' if detail else 'icon')
         photo=self.preview_photo(source.resize((side,side),Image.Resampling.BILINEAR),kind,(side,side),angle)
         canvas.party_photos.put(key,photo)
         return photo
 
     @staticmethod
     def decode_party_source(path,kind,box,edge,mods):
-        if kind!='portrait':path=checked_path(mods,path)
+        if kind not in ('portrait','pack'):path=checked_path(mods,path)
         pixels=Overlay.read_preview(path,kind,box)
         return None if pixels is None else Overlay.preview_size(pixels,kind,(edge,edge))
 
@@ -3516,6 +3978,9 @@ class Overlay:
     @staticmethod
     def read_icon_entry(manager,cid,skin,box,portrait):
         try:
+            if is_pack_name(skin):
+                im=Overlay.read_preview(RESOURCE_ROOT/PACK_PREVIEW_FILE,'pack',None)
+                return Overlay.preview_size(im,'pack',(288,288)) if im is not None else None
             path=portrait
             kind='portrait'
             if skin is not None:
@@ -3545,11 +4010,11 @@ class Overlay:
             rows=rows[max(0,start-2):start+8]
         wanted={}
         for cid in rows:
-            current=self.skin(cid)
-            skins=carousel_skins(self.collection_info(cid),current)
+            current,skins,package=self.collection_choices(cid,party=party)
             center=skins.index(current)
             radius=3 if party else 5
-            for skin in skins[max(0,center-radius):center+radius+1]:
+            visible=skins[max(0,center-radius):center+radius+1]
+            for skin in [*visible,package] if package is not None else visible:
                 key=self.icon_entry_key(cid,skin)
                 wanted[key]=None
         for key in wanted:
@@ -3650,10 +4115,11 @@ class Overlay:
                     skins=state['skins']
                     first=max(0,math.ceil(state['phase']-3.35))
                     last=min(len(skins),math.floor(state['phase']+3.35)+1)
-                    for skin in skins[first:last]:
+                    for index in range(first,last):
+                        skin=self.party_arc_preview_skin(state,index)
                         source_key=(cid,skin)
                         if source_key in canvas.party_sources:continue
-                        kind='portrait' if skin is None else 'icon'
+                        kind='portrait' if skin is None else 'pack' if is_pack_name(skin) else 'icon'
                         try:path,box=self.preview_asset(cid,skin,kind)
                         except Exception:path=None
                         if path:
@@ -3669,6 +4135,11 @@ class Overlay:
             canvas.preview_job=self.root.after(self.motion_delay(),load) if future is not None or pending else None
 
         canvas.preview_job=self.root.after_idle(load)
+
+    @staticmethod
+    def party_arc_preview_skin(state,index):
+        package=state.get('package')
+        return package if package is not None and index==state['pos'] else state['skins'][index]
 
     def draw_party_arc(self,canvas,state,phase):
         state['phase']=phase
@@ -3712,14 +4183,15 @@ class Overlay:
             canvas.coords(tile['image'],x,y)
             canvas.coords(tile['label'],x,y)
             variant=(max(1,2*round((side-4)/2)),2*round(angle/2))
-            skin=skins[index]
+            skin=self.party_arc_preview_skin(state,index)
             key=state['cid'],skin
-            if tile['variant']==variant:continue
+            render_key=(skin,*variant)
+            if tile['variant']==render_key:continue
             if key not in canvas.party_sources:
                 canvas.party_preview_queue[state['tag']]=state
                 continue
             photo=self.party_photo(canvas,*key,*variant)
-            tile.update(variant=variant,photo=photo)
+            tile.update(variant=render_key,photo=photo)
             canvas.itemconfigure(tile['image'],image=photo or '',state='normal' if photo else 'hidden')
             canvas.itemconfigure(tile['label'],state='hidden' if photo else 'normal')
         if canvas.party_preview_queue:self.queue_party_sources(canvas)
@@ -3758,6 +4230,7 @@ class Overlay:
                 self.party_detail_canvas=OverlayCanvas(self.grid_page,bg=self.c['panel'],highlightthickness=0,width=detail_width)
                 self.party_detail_canvas.pack(side='right',fill='y')
             cv=self.icon_canvas=OverlayCanvas(self.grid_page,bg=self.c['panel'],highlightthickness=0,width=width-detail_width,height=1)
+            cv.party_view=party
             cv.preview_job=None
             cv.pack(side='left',fill='both',expand=True)
             def resized(_):
@@ -3797,35 +4270,43 @@ class Overlay:
             if not party:cv.create_line(center,0,center,cv.content_height,fill=self.c['accent'],width=2,tags=('centerline',))
         if not party:cv.coords('centerline',center,0,center,cv.content_height)
         visible={f'row:{char}' for char in rows}
-        for tag in cv.row_signatures.keys()-visible:
+        for tag in (cv.row_signatures.keys() | cv.row_positions.keys() | cv.row_items.keys())-visible:
             cv.delete(tag,tag+'label',tag+'band',tag+'zoom')
-            del cv.row_signatures[tag],cv.row_positions[tag],cv.row_items[tag]
+            cv.row_signatures.pop(tag,None)
+            cv.row_positions.pop(tag,None)
+            cv.row_items.pop(tag,None)
             cv.row_photos.pop(tag,None)
             cv.preview_slots.pop(tag,None)
             cv.icon_tiles.pop(tag,None)
             cv.row_hits.pop(tag,None)
             cv.rendered_sizes.pop(tag,None)
+            cv.arc_rows.pop(tag,None)
+            cv.party_preview_queue.pop(tag,None)
         for ordinal,char in enumerate(rows):
             focused=ordinal==index
             stretch=(.5 if focused else int(ordinal>index))*row_zoom
             cy=top+(ordinal+.5+stretch)*rowh
             rh=rowh*(1+row_zoom if focused else 1)
-            current=self.skin(char);info=self.collection_info(char);skins=carousel_skins(info,current);pos=skins.index(current)
+            info=self.collection_info(char)
+            current,skins,package=self.collection_choices(char,party=party)
+            pos=skins.index(current)
             tag=f'row:{char}'
             title=skin_title(info,current,alternate=(char,current) in self.alias_view) if party else None
             order=tuple(skins)
-            sig=(current,order,focused,char==self.model.active,title)
+            sig=(current,order,focused,char==self.model.active,title,package)
             existing_arc=cv.arc_rows.get(tag)
-            if cv.row_signatures.get(tag)==sig and tag not in moving and tag+'label' not in moving and not (self.motion and self.motion[0]==char):
+            if (cv.row_signatures.get(tag)==sig and tag in cv.row_positions and tag in cv.row_items
+                    and tag not in moving and tag+'label' not in moving and not (self.motion and self.motion[0]==char)):
                 dy=cy-cv.row_positions[tag]
                 if dy:
                     for item in (tag,tag+'label',tag+'band',tag+'zoom'):cv.move(item,0,dy)
                     cv.row_positions[tag]=cy
                 row_items.update(cv.row_items[tag]);continue
-            reuse_arc=existing_arc is not None and existing_arc['skins']==skins
+            reuse_arc=existing_arc is not None and existing_arc['skins']==skins and existing_arc.get('package')==package
             if party and not reuse_arc:cv.delete(tag)
             cv.delete(tag+'label',tag+'band',tag+'zoom')
-            cv.row_signatures[tag]=sig;cv.row_positions[tag]=cy;local_items={}
+            cv.row_signatures.pop(tag,None)
+            cv.row_positions[tag]=cy;local_items={}
             if focused:
                 band=cv.create_rectangle(0,cy-rh/2,width,cy+rh/2,fill=self.c['bg'],outline='',tags=(tag+'band',));cv.tag_lower(band)
             heading_y=max(cy-rh/2+self.px(3),cy+min(dy-party_arc_extent(side,d) for d,(_,dy,side) in enumerate(arc))-self.px(19)) if party else cy-rh*.43
@@ -3865,11 +4346,12 @@ class Overlay:
             else:oldpos=pos
             if party:
                 state=existing_arc if reuse_arc else {
-                    'tag':tag,'cid':char,'skins':skins,'pos':pos,'arc':arc,'phase':oldpos,
+                    'tag':tag,'cid':char,'skins':skins,'pos':pos,'arc':arc,'phase':oldpos,'package':package,
                     'pitch':rpitch,'x':center,'y':cy,'tiles':{},'animation':0,
                 }
                 cv.arc_rows[tag]=state
                 if not reuse_arc:
+                    if package is not None:self.party_source(cv,char,package)
                     for skin in skins[max(0,oldpos-3):oldpos+4]:
                         self.party_source(cv,char,skin)
                 restart=state['pos']!=pos or not reuse_arc
@@ -3881,6 +4363,7 @@ class Overlay:
                         state['animation']+=1
                         self.draw_party_arc(cv,state,pos)
                 cv.row_items[tag]={}
+                cv.row_signatures[tag]=sig
                 continue
             offset=0.
             if self.motion and self.motion[0]==char:
@@ -3925,6 +4408,7 @@ class Overlay:
                 row_items[item]=char;local_items[item]=char
                 previews[image]=(label,char,skin,max(1,side-4))
             cv.preview_slots[tag]=previews;cv.row_items[tag]=local_items
+            cv.row_signatures[tag]=sig
             if offset:
                 self.slide(cv,tag,offset,0,min(320,145+abs(pos-oldpos)*19))
         if party:
@@ -3986,8 +4470,10 @@ class Overlay:
                 motion(e)
             self.icon_drag=None
             if not d:
-                pending_cid=self.pending_icon_skin[0] if self.pending_icon_skin is not None else row_at(e)
-                if getattr(cv,'blank_press',None) and self.action_clicks.icon_repeat(pending_cid,e.x_root,e.y_root):
+                press=getattr(cv,'blank_press',None)
+                pending_cid=press[2] if press and len(press)>2 else (
+                    self.pending_icon_skin[0] if self.pending_icon_skin is not None else row_at(e))
+                if press and self.action_clicks.icon_repeat(pending_cid,e.x_root,e.y_root):
                     self.action_clicks.cancel();self.app.overlay_reload()
                 cv.blank_press=None;return
             cv.blank_press=None
@@ -4105,13 +4591,15 @@ class Overlay:
             canvas.preview_job=self.root.after_idle(lambda:self.load_icon_previews(canvas))
 
     def load_icon_previews(self,canvas,*,prepare=False):
+        # Party arcs schedule their own preview reads and have no icon slots.
+        if getattr(canvas,'party_view',False):return
         canvas.preview_job=None
         if not canvas.winfo_exists() or canvas is not self.icon_canvas or not hasattr(canvas,'row_positions'):return
         top=canvas.canvasy(0)
         bottom=top+canvas.winfo_height()
         margin=canvas.row_pitch*(1. if prepare else 1.5)
         nearby=[tag for tag,center in canvas.row_positions.items()
-                if top-margin<=center<=bottom+margin]
+                if tag in canvas.preview_slots and tag in canvas.rendered_sizes and top-margin<=center<=bottom+margin]
         for tag in canvas.row_photos.keys()-set(nearby):
             canvas.rendered_sizes[tag].clear()
             for image in canvas.row_photos.pop(tag):
@@ -4206,7 +4694,11 @@ class Overlay:
     def toggle_zoom(self):
         self.action_clicks.cancel();self.icon_zoom=not self.icon_zoom;self.fill_grid();return 'break'
     def icon_press(self,e,cid,pos,skins,tag,j,pitch,arc=None):
-        if not self.app.overlay_allowed():return
+        if not self.app.overlay_allowed():
+            if self.action_clicks.icon_repeat(cid,e.x_root,e.y_root):
+                self.icon_canvas.blank_press=(e.x_root,e.y_root,cid)
+                return 'break'
+            return
         if self.party_view_return is not None:
             self.party_row_click=None
             self.clicks.cancel()

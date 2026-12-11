@@ -46,6 +46,8 @@ def find_character_id(folder_name, database):
         return next(iter(identities)) if len(identities)==1 else None
     if traveler_key(folder_name) in GENERIC_TRAVELER:return None
 
+    # Accept a full compact alias such as Yunjin at a token boundary in bilingual folders.
+    tokens={normalize(token) for token in re.findall(r'[a-zA-Z]+',folder_name)}
     for korean, english in database.items():
         if normalize(english) == normalized:
             return english
@@ -58,6 +60,9 @@ def find_character_id(folder_name, database):
         )
 
         if re.search(pattern, folder_name, re.I):
+            return english
+
+        if len(english.split())>1 and normalize(english) in tokens:
             return english
 
         if normalize(korean) == normalized:
@@ -82,6 +87,7 @@ class SkinDatabase:
             self.names = json.load(f)
         for cid,name in TRAVELER_NAMES.items():
             self.names.setdefault(name,cid)
+        self.names.setdefault('페이몬','Paimon')
 
         self.data = {
             "version": 1,
@@ -139,6 +145,7 @@ class SkinDatabase:
         with os.scandir(parent) as entries:
             folders=sorted((entry.name for entry in entries if is_plain_directory(entry)),key=str.casefold)
         for name in folders:
+            if name.casefold().startswith('disabled .rsm-pack-'):continue
             folder=parent/name
             if name.startswith(("__GIMI_TEMP_", "__GIMI_ROLLBACK_")):
                 raise RuntimeError(f"중단된 폴더 작업을 확인하세요: {folder}")
@@ -263,8 +270,27 @@ class SkinDatabase:
                 "overlay_last_applied": previous.get("overlay_last_applied") if previous.get("overlay_last_applied") in available else None
             }
             applied=previous.get('overlay_reloaded_skin')
-            if same_mods and isinstance(applied,str) and applied in available:
+            pack_digest=previous.get('overlay_loaded_pack_digest')
+            if (same_mods and isinstance(applied,str)
+                    and (applied in available or applied in ('RSM 빠른 전환','RSM 스킨 패키지')
+                         or ('RSM 스킨 패키지' in applied and isinstance(pack_digest,str)))):
                 updated[character_id]['overlay_reloaded_skin']=applied
+                if isinstance(pack_digest,str):
+                    updated[character_id]['overlay_loaded_pack_digest']=pack_digest
+            pack_previous=previous.get('overlay_pack_previous')
+            if same_mods and isinstance(pack_previous,str) and pack_previous in available:
+                updated[character_id]['overlay_pack_previous']=pack_previous
+            pack_variant=previous.get('overlay_pack_variant')
+            if (same_mods and isinstance(pack_variant,dict) and isinstance(pack_variant.get('skin'),str)
+                    and pack_variant['skin'] in available):
+                updated[character_id]['overlay_pack_variant']=pack_variant
+            reserved=previous.get('overlay_reserved_pack_blocks')
+            if same_mods and isinstance(reserved,list) and reserved:
+                updated[character_id]['overlay_reserved_pack_blocks']=reserved
+            members=previous.get('overlay_pack_member_names')
+            if same_mods and isinstance(members,dict):
+                updated[character_id]['overlay_pack_member_names']={digest:names for digest,names in members.items()
+                    if isinstance(names,dict)}
             if 'skin_parents' in info:
                 updated[character_id]['skin_parents']=info['skin_parents']
 
@@ -277,14 +303,17 @@ class SkinDatabase:
         for character_id in inaccessible:
             if character_id in old:
                 updated[character_id] = old[character_id].copy()
-                if not same_mods:updated[character_id].pop('overlay_reloaded_skin',None)
+                if not same_mods:
+                    updated[character_id].pop('overlay_reloaded_skin',None)
+                    updated[character_id].pop('overlay_loaded_pack_digest',None)
+                    updated[character_id].pop('overlay_reserved_pack_blocks',None)
 
         self.data["characters"] = updated
         self.data["settings"]["mods_path"] = str(
             self.mods_path.resolve()
         )
 
-        self.save()
+        if updated != old or not same_mods or not self.database_file.exists():self.save()
         return updated
 
     def set_preferred(self, character, skin):

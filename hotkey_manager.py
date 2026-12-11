@@ -68,13 +68,17 @@ def wheel_routes_to_overlay(route,foreground,x,y):
 
 class HotkeyManager:
 
-    def __init__(self, on_party, on_current, on_error=None, on_overlay=None, on_overlay_wheel=None, on_manual_reload=None):
+    def __init__(self, on_party, on_current, on_error=None, on_overlay=None, on_overlay_wheel=None,
+                 on_manual_reload=None,on_field_input=None,on_game_wheel=None):
         self.on_party = on_party
         self.on_current = on_current
         self.on_error = on_error
         self.on_overlay = on_overlay
         self.on_overlay_wheel = on_overlay_wheel
+        self.on_game_wheel=on_game_wheel
+        self.package_wheel_game=None
         self.on_manual_reload = on_manual_reload
+        self.on_field_input = on_field_input
         self.overlay_wheel = None
         self.recent_game_wheels=deque(maxlen=16)
 
@@ -150,11 +154,11 @@ class HotkeyManager:
         user.UnhookWindowsHookEx.restype=wintypes.BOOL
         user.GetForegroundWindow.argtypes=[]
         user.GetForegroundWindow.restype=wintypes.HWND
-
         @callback_type
         def wheel(code,message,data):
             route=self.overlay_wheel
-            if code==0 and message==WM_MOUSEWHEEL and route is not None:
+            game=self.package_wheel_game
+            if code==0 and message==WM_MOUSEWHEEL and (route is not None or game is not None):
                 event=ctypes.cast(data,ctypes.POINTER(MouseHookData)).contents
                 foreground=user.GetForegroundWindow()
                 if wheel_routes_to_overlay(route,foreground,event.point.x,event.point.y):
@@ -164,6 +168,9 @@ class HotkeyManager:
                             self.on_overlay_wheel(delta,foreground)
                             return 1
                         self.emit_game_wheel(delta,foreground,event.time,'legacy')
+                elif game is not None and foreground==game:
+                    delta=ctypes.c_short(event.data>>16).value
+                    if delta:self.emit_game_wheel(delta,foreground,event.time,'legacy',package_only=True)
             return user.CallNextHookEx(None,code,message,data)
 
         return user.SetWindowsHookExW(WH_MOUSE_LL,wheel,None,0),wheel
@@ -182,13 +189,19 @@ class HotkeyManager:
         user.GetAsyncKeyState.argtypes=[ctypes.c_int]
         user.GetAsyncKeyState.restype=ctypes.c_short
         down=False
+        digits=set()
 
         @hook_type
         def watch(code,message,data):
             nonlocal down
             if code==0:
                 event=ctypes.cast(data,ctypes.POINTER(KeyboardHookData)).contents
-                if event.vk==VK_F10 and not event.flags&0x10:
+                if self.on_field_input and 0x31<=event.vk<=0x34 and not event.flags&0x10:
+                    if event.flags&0x80:digits.discard(event.vk)
+                    elif event.vk not in digits:
+                        digits.add(event.vk)
+                        self.on_field_input(event.vk-0x30,user.GetForegroundWindow())
+                if self.on_manual_reload and event.vk==VK_F10 and not event.flags&0x10:
                     if event.flags&0x80:down=False
                     elif not down:
                         down=True
@@ -220,7 +233,7 @@ class HotkeyManager:
             return None
         return window
 
-    def emit_game_wheel(self,delta,foreground,ticks,source):
+    def emit_game_wheel(self,delta,foreground,ticks,source,*,package_only=False):
         # A physical detent may arrive through both Windows APIs. Match only across sources.
         for index,(value,window,at,origin) in enumerate(self.recent_game_wheels):
             nearby=min((ticks-at)&0xffffffff,(at-ticks)&0xffffffff)<=16
@@ -228,20 +241,22 @@ class HotkeyManager:
                 del self.recent_game_wheels[index]
                 return
         self.recent_game_wheels.append((delta,foreground,ticks,source))
-        self.on_overlay_wheel(delta,foreground)
+        callback=self.on_game_wheel if package_only else self.on_overlay_wheel
+        if callback:callback(delta,foreground)
 
     def receive_raw_wheel(self,handle,ticks):
         route=self.overlay_wheel
-        if route is None or route[2] is None:return
         foreground=self.user32.GetForegroundWindow()
-        if foreground!=route[2]:return
+        routed=route is not None and foreground==route[2]
+        package_only=not routed and foreground and foreground==self.package_wheel_game
+        if not (routed or package_only):return
         event=RawMouseInput()
         size=wintypes.UINT(ctypes.sizeof(event))
         read=self.user32.GetRawInputData(handle,0x10000003,ctypes.byref(event),
                                          ctypes.byref(size),ctypes.sizeof(RawInputHeader))  # RID_INPUT
         if read==ctypes.sizeof(event) and event.header.kind==0 and event.mouse.buttons&0x0400:
             delta=ctypes.c_short(event.mouse.buttons>>16).value
-            if delta:self.emit_game_wheel(delta,foreground,ticks,'raw')
+            if delta:self.emit_game_wheel(delta,foreground,ticks,'raw',package_only=bool(package_only))
 
     def unregister_raw_wheel(self,window):
         import win32gui
@@ -276,9 +291,9 @@ class HotkeyManager:
                 raw_window=self.register_raw_wheel()
                 wheel_hook=self.install_overlay_wheel()
                 if not raw_window and not wheel_hook[0]:missing.append('RSM 마우스 휠')
-            if getattr(self,'on_manual_reload',None):
+            if getattr(self,'on_manual_reload',None) or getattr(self,'on_field_input',None):
                 reload_hook=self.observe_f10()
-                if not reload_hook[0]:missing.append('수동 F10 감지')
+                if not reload_hook[0]:missing.append('숫자키·수동 F10 감지')
             if self.on_error:
                 self.on_error('입력 등록 실패 · '+', '.join(missing) if missing else '핫키 및 마우스 입력 준비 완료')
             self.dispatch_messages(bindings,raw_window)

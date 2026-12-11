@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from skin_database import DISABLED, is_disabled, original_name
 from transaction_manager import TransactionManager, read_scope, valid_scope
+from traveler_identity import TRAVELER_NAMES
 
 
 SCOPE_LABELS = {'current': '온 필드 스킨 적용', 'party': '필드 파티 스킨 적용', 'all': '모두 적용'}
@@ -42,24 +43,38 @@ class SkinScope:
     def restricted(self):
         return self.mode != 'all'
 
+    @property
+    def keep_traveler(self):
+        return self.state.get('keep_traveler', False)
+
     def applies(self, cid):
-        return not self.restricted or cid in self.members
+        return (not self.restricted or cid in self.members
+                or (self.keep_traveler and cid in TRAVELER_NAMES))
 
     def saved(self, cid):
         skins = self.state['selections'].get(cid)
         return tuple(skins) if skins is not None else None
 
-    def prepare(self, mode=None, members=None, *, choices=None, preserve_excluded=False, refresh=False):
+    def prepare(self, mode=None, members=None, *, choices=None, preserve_excluded=False,
+                refresh=False, keep_traveler=None):
         mode = self.mode if mode is None else mode
         members = () if mode == 'all' else self.members if members is None else members
+        keep_traveler = self.keep_traveler if keep_traveler is None else keep_traveler
         selections = dict(self.state['selections'])
-        after = valid_scope({'mode': mode, 'members': list(members),
-                             'selections': selections if mode != 'all' else {}})
+        after = {'mode': mode, 'members': list(members),
+                 'selections': selections if mode != 'all' else {}}
+        if keep_traveler:
+            after['keep_traveler'] = keep_traveler
+        valid_scope(after)
         catalog = self.manager.db.data['characters']
         choices = choices or {}
-        old_members, new_members = set(self.members), set(members)
-        full_scan = refresh or self.mode == 'all' or mode == 'all'
-        affected = set(catalog) if full_scan else (old_members ^ new_members) & catalog.keys()
+        old_applied, new_applied = set(self.members), set(members)
+        if self.mode != 'all' and self.keep_traveler:
+            old_applied.update(TRAVELER_NAMES)
+        if mode != 'all' and keep_traveler:
+            new_applied.update(TRAVELER_NAMES)
+        full_scan = refresh or (mode != self.mode and 'all' in (self.mode, mode))
+        affected = set(catalog) if full_scan else (old_applied ^ new_applied) & catalog.keys()
         affected |= choices.keys()
         operations, changed, checked_folders = [], set(), {}
         for cid in sorted(affected):
@@ -67,7 +82,7 @@ class SkinScope:
             known = set(info['known_skins'])
             if cid in choices and choices[cid] is not None and choices[cid] not in known:
                 raise ValueError(f'{cid}: 저장할 스킨이 없습니다.')
-            physical = full_scan or cid in old_members or cid in new_members or cid not in selections
+            physical = full_scan or mode == 'all' or cid in old_applied or cid in new_applied or cid not in selections
             folders = self.manager.get_folders(cid) if physical else ()
             desired = list(selections[cid]) if cid in selections else enabled_skins(folders)
             if cid in choices:
@@ -79,7 +94,7 @@ class SkinScope:
                 selections[cid] = desired
             if physical:
                 checked_folders[cid] = set(folders)
-                active = set(desired) if mode == 'all' or cid in new_members else set()
+                active = set(desired) if mode == 'all' or cid in new_applied else set()
                 for folder in folders:
                     name = original_name(folder)
                     target = name if name in active else DISABLED + name
@@ -94,6 +109,13 @@ class SkinScope:
             selections[cid] = [new if name == old else name for name in selections[cid]]
         return ScopePlan(self.state, dict(self.state, selections=selections),
                          [(source, target.name)], {cid}, {})
+
+    def forget_skin(self,cid,skin):
+        saved=self.saved(cid)
+        if saved is not None and skin in saved:
+            selections=dict(self.state['selections'])
+            selections[cid]=[name for name in saved if name!=skin]
+            self.execute(ScopePlan(self.state,dict(self.state,selections=selections),[],set(),{}))
 
     def execute(self, plan):
         if plan.pending:

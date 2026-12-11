@@ -3,7 +3,7 @@ import json
 import os
 import re
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from safe_fs import atomic_json, checked_path, is_link, retry_windows_io
@@ -27,7 +27,8 @@ def valid_scope(state):
     mode,members,selections=state['mode'],state.get('members'),state.get('selections')
     limits={'all':(0,0),'current':(1,1),'party':(1,4)}
     low,high=limits[mode]
-    if (not names(members) or not low<=len(members)<=high or not isinstance(selections,dict)
+    if (type(state.get('keep_traveler',False)) is not bool
+            or not names(members) or not low<=len(members)<=high or not isinstance(selections,dict)
             or any(not isinstance(cid,str) or not cid or not names(skins) for cid,skins in selections.items())
             or (mode=='all' and selections)):
         raise ValueError('스킨 적용 범위 기록이 잘못되었습니다.')
@@ -61,12 +62,12 @@ def transaction_lock(root):
 
 class TransactionManager:
     @classmethod
-    def execute(cls, operations, *, root, scope=None):
+    def execute(cls, operations, *, root, scope=None, locked=False, cancel=None, before_commit=None):
         operations = [(source, target) for source, target in operations if source.name != target]
         if not operations and scope is None:
             return True
         root = Path(root)
-        with transaction_lock(root):
+        with (nullcontext() if locked else transaction_lock(root)):
             cls.recover_locked(root)
             if scope is not None:
                 before,after=map(valid_scope,scope)
@@ -91,8 +92,10 @@ class TransactionManager:
                 # that a scanner or another reader can have open on Windows.
                 with progress.open('xb') as cursor_file:
                     for cursor,(source,target) in enumerate(steps,1):
+                        if cancel is not None:cancel()
                         cls.move(source,target,root)
                         cls.save_progress(cursor_file,'forward',cursor)
+                    if before_commit is not None:before_commit()
                     cls.save_progress(cursor_file,'committed',len(steps))
             except Exception as original:
                 try:
