@@ -4,19 +4,23 @@
 
 ## 사용 모습
 
-**[스킨 패키지로 즉시 스킨 전환 · MP4](assets/demo-skin-package.mp4)**
+**[스킨 패키지로 즉시 스킨 전환]**
 
-[![스킨 패키지로 즉시 스킨을 전환하는 장면](assets/demo-skin-package.jpg)](assets/demo-skin-package.mp4)  
+[![스킨 패키지로 즉시 스킨을 전환하는 장면](assets/demo-skin-package.jpg)](https://github.com/user-attachments/assets/d186463a-0260-48f9-b9dc-2782f31c4b6e)  
 
 스킨 패키지는 같은 캐릭터의 호환 스킨을 하나로 묶어, 처음 로드한 뒤에는 F10 없이 바로 전환할 수 있게 해주는 기능입니다.
 
-**[단축키로 스킨 바꾸기 · MP4](assets/demo-hotkey.mp4)**
+<br>
 
-[![게임 중 스킨이 바뀌는 장면](assets/demo-hotkey.jpg)](assets/demo-hotkey.mp4)
+**[단축키로 스킨 바꾸기]**
 
-**[미리보기에서 스킨 고르기 · MP4](assets/demo-preview.mp4)**
+[![게임 중 스킨이 바뀌는 장면](assets/demo-hotkey.jpg)](https://github.com/user-attachments/assets/1cfafef9-e560-4d54-93f2-12f401cbc38f)
 
-[![미리보기를 보며 스킨을 고르는 장면](assets/demo-preview.jpg)](assets/demo-preview.mp4)
+<br>
+
+**[미리보기에서 스킨 고르기]**
+
+[![미리보기를 보며 스킨을 고르는 장면](assets/demo-preview.jpg)](https://github.com/user-attachments/assets/0a66efc0-4825-43f2-a7f4-680375878d57)
 
 ## 시작하기
 
